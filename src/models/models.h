@@ -7,6 +7,8 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
+#include <unordered_set>
 
 class llama_memory_hybrid_idx_context;
 
@@ -2705,7 +2707,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void post_arch_tensors(llama_model_loader & ml) override;
 
     int n_layer_phys() const override { return n_phys; }
-    int layer_phys(int il) const;
+    int layer_phys(int il) const override;
 
     int      n_phys     = 0;
     uint32_t core_start = 0;
@@ -3084,6 +3086,13 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     class llm_graph_input_kpool;
 
+    // hc weights with the 1/hc factor folded in, where that is bit-exact
+    mutable std::unordered_set<const ggml_tensor *> hc_prescaled_set;
+    mutable std::once_flag hc_fold_once;
+
+    void hc_fold_impl() const;
+    void hc_fold() const { std::call_once(hc_fold_once, [this] { hc_fold_impl(); }); }
+
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
@@ -3116,6 +3125,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * block_out,
                     ggml_tensor * inject,
                             int   il);
+
+        bool hc_prescaled(const ggml_tensor * w) const;
 
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,

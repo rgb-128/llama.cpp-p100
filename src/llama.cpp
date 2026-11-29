@@ -10,6 +10,7 @@
 #include "llama-model-loader.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
+#include "models/models.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -490,6 +491,10 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
 }
 
 void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
+    if (model->arch == LLM_ARCH_QWEN4EXP && !static_cast<const llama_model_qwen4exp *>(model)->hc_prescaled_set.empty()) {
+        LLAMA_LOG_ERROR("%s: hc weights were folded in place (set LLAMA_QWEN4EXP_HC_FOLD=0 to save), not saving\n", __func__);
+        return;
+    }
     llama_model_saver ms(model);
     ms.add_kv_from_model();
     ms.add_tensors_from_model();

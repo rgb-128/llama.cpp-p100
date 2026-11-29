@@ -6,6 +6,8 @@
 #include <string>
 #include <unordered_set>
 #include <list>
+#include <optional>
+#include <vector>
 #include <map>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens

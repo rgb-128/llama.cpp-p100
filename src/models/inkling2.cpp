@@ -59,8 +59,9 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     // no RoPE, the relative-position bias carries the positions
     hparams.rope_pattern.fill(false);
 
-    // the convolution state keeps K, V, the attention output and the FFN output of the widest layer
-    uint64_t n_channels_max = 0;
+    // Split K/V conv state (cache_r_l, split by KV heads under -sm tensor) from
+    // mirrored attn_post_conv + ffn_post_conv state (cache_ple_r_l, mirrored).
+    uint64_t n_kv_channels_max = 0;
 
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         if (!hparams.n_head_kv(il) || hparams.n_head(il) % hparams.n_head_kv(il) ||
@@ -69,14 +70,17 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
             throw std::runtime_error("inkling2: invalid attention or expert dimensions");
         }
 
-        n_channels_max = std::max<uint64_t>(n_channels_max, 2ull * hparams.n_embd_k_gqa(il) + 2ull * hparams.n_embd);
+        n_kv_channels_max = std::max<uint64_t>(n_kv_channels_max, 2ull * hparams.n_embd_k_gqa(il));
     }
 
-    if (n_channels_max * (hparams.n_shortconv_l_cache - 1) > UINT32_MAX) {
+    const uint64_t n_post_channels = 2ull * hparams.n_embd;
+    if (n_kv_channels_max * (hparams.n_shortconv_l_cache - 1) > UINT32_MAX ||
+        n_post_channels * (hparams.n_shortconv_l_cache - 1) > UINT32_MAX) {
         throw std::runtime_error("inkling2: convolution state is too large");
     }
 
-    hparams.n_sconv_channels = n_channels_max;
+    hparams.n_sconv_channels      = n_kv_channels_max;
+    hparams.n_sconv_post_channels = n_post_channels;
 
     type = LLM_TYPE_UNKNOWN;
 }
@@ -225,7 +229,9 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         ggml_build_forward_expand(gf, dynamic);
     }
 
-    ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
+    const size_t elem_sz = ggml_element_size(history);
+    ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs,
+            (n_conv - 1)*elem_sz, history->nb[1], offset*(n_conv - 1)*elem_sz);
 
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
@@ -314,7 +320,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
     ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
-    history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+
+    ggml_tensor * post_state   = recr->mctx->get_p_l(il);
+    ggml_tensor * post_history = build_rs(recr, post_state, hparams.n_sconv_post_channels*(hparams.n_shortconv_l_cache - 1), ubatch.n_seqs);
 
     ggml_tensor * inpSA = cur;
 
@@ -378,19 +386,16 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 
-        // one zero tensor per head count for the whole graph
-        ggml_tensor *& zero = zero_sinks[n_head];
-        if (!zero) {
-            zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
-        }
-        sinks = zero;
+        // Derive a fresh zero sinks tensor from the head-split sinks projection (without mutating sinks in-place)
+        // so its split axis matches Q under -sm tensor.
+        ggml_tensor * zero_sink = ggml_scale(ctx0, ggml_view_1d(ctx0, sinks, n_head, 0), 0.0f);
 
         cur = build_attn(inp,
                 nullptr, nullptr, nullptr,
-                Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
+                Qcur, Kcur, Vcur, table, zero_sink, 1.0f/sqrtf(n_embd_head), il);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
-        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
+        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, post_state, post_history, recr, 0);
         cb(cur, "attn_out", il);
     }
 
@@ -427,7 +432,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             nullptr,
             layer.ffn_gate_up_exps);
 
-    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
+    cur = convolve(cur, layer.ffn_post_conv, nullptr, post_state, post_history, recr, n_embd);
     cb(cur, "ffn_out", il);
 
     cur = ggml_add(ctx0, ffn_inp, cur);

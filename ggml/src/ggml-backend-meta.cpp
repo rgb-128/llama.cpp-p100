@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <set>
 #include <string>
@@ -153,10 +155,6 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_
 static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(ggml_backend_dev_t dev);
 
 static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    if (ggml_flash_attn_ext_has_indexed_bias(op)) {
-        return false;
-    }
-
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
     return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
@@ -407,7 +405,7 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
 // Container to hold the tensor slices per simple ggml backend buffer.
 struct ggml_backend_meta_simple_tensor_container {
     std::vector<ggml_context_ptr> ctxs;
-    std::map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
 
     ggml_backend_meta_simple_tensor_container(const ggml_init_params & params, const int n_simple) {
         ctxs.reserve(n_simple);
@@ -436,7 +434,16 @@ struct ggml_backend_meta_buffer_context {
     // The size of the split state cache is unbounded and can theoretically grow infinitely large.
     // However, it is also expensive to build and clearing it on every rebuild in ggml_backend_meta_graph_compute is too expensive.
     static constexpr size_t nbtc = GGML_TENSOR_SIZE - sizeof(ggml_tensor::padding);
-    std::map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>> split_state_cache;
+    // Hashed, not ordered: rebuilding the 64-layer verify graph looks up ~11k split states. With
+    // the single lookup and the pooled source states below, a rebuild of that graph went from
+    // 40-55 ms to 20-30 ms (OPTLOG 192). It happens every time the verify width changes.
+    struct split_state_key_hash {
+        size_t operator()(const std::pair<const ggml_tensor *, bool> & k) const {
+            return std::hash<const void *>()(k.first) ^ (k.second ? size_t(0x9e3779b97f4a7c15ull) : 0);
+        }
+    };
+    std::unordered_map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>,
+        split_state_key_hash> split_state_cache;
 
     int debug;
 
@@ -731,12 +738,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             }
             GGML_ABORT("fatal error");
         }
-        // permuted view: split the view dim that spans the src split axis, other dims must be inside one element of it or outside the span
+        // permuted view: split the view dim that spans the src split axis (or one equal segment/repeat of a split),
+        // other dims must be inside one element of it or outside the span
         if (ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
             const size_t nb_axis = tensor->src[0]->nb[axis];
             const size_t nb_next = tensor->src[0]->nb[axis+1];
+            const size_t n_seg   = (src_ss[0].n_segments == 1 && src_ss[0].nr[0] > 1)
+                ? (size_t) src_ss[0].nr[0]
+                : (src_ss[0].n_segments > 0 ? src_ss[0].n_segments : 1);
+            const size_t seg_sz  = (nb_next % n_seg == 0) ? (nb_next / n_seg) : nb_next;
             for (int dim = 0; dim < GGML_MAX_DIMS; dim++) {
-                if (tensor->ne[dim] == 1 || tensor->nb[dim] < nb_axis || tensor->nb[dim]*tensor->ne[dim] != nb_next) {
+                const size_t span = tensor->nb[dim]*tensor->ne[dim];
+                const bool span_ok = span == nb_next || (n_seg > 1 && span == seg_sz && (tensor->view_offs % seg_sz) == 0);
+                if (tensor->ne[dim] == 1 || tensor->nb[dim] < nb_axis || !span_ok) {
                     continue;
                 }
                 bool others_ok = true;
@@ -837,11 +851,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     auto handle_flash_attn_ext = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         GGML_ASSERT(tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        GGML_ASSERT(tensor->src[7] == nullptr || src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(tensor->src[6] == nullptr || src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
 
@@ -852,6 +868,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
         GGML_ASSERT(kv_split || kv_mirrored);
         GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_0);
+        GGML_ASSERT(tensor->src[6] == nullptr || src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_1);
         return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
     };
 
@@ -928,10 +945,26 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return ret;
         }
 
-        std::vector<ggml_backend_meta_split_state> src_ss(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1});
+        // One source-state vector per recursion depth, reused: each state is ~2 KB, and building
+        // ten of them from scratch on every call was a large part of a graph rebuild.
+        // (a deque: growing it for a deeper call must not move the vectors shallower calls hold)
+        static thread_local std::deque<std::vector<ggml_backend_meta_split_state>> src_ss_pool;
+        static thread_local size_t src_ss_depth = 0;
+        if (src_ss_pool.size() <= src_ss_depth) {
+            src_ss_pool.emplace_back(GGML_MAX_SRC, ggml_backend_meta_split_state{GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1});
+        }
+        std::vector<ggml_backend_meta_split_state> & src_ss = src_ss_pool[src_ss_depth];
+        struct depth_guard {
+            size_t & d;
+            explicit depth_guard(size_t & d) : d(d) { d++; }
+            ~depth_guard() { d--; }
+        } guard(src_ss_depth);
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
-                src_ss[i] = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+                // only axis, n_segments and nr[0] are read for an absent source
+                src_ss[i].axis       = GGML_BACKEND_SPLIT_AXIS_UNKNOWN;
+                src_ss[i].n_segments = 1;
+                src_ss[i].nr[0]      = 1;
                 continue;
             }
             src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true);
@@ -1199,8 +1232,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
-        buf_ctx->split_state_cache[key].first = calculate_split_state();
-        memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
+        // computed before the entry is looked up again: the computation recurses into the sources,
+        // which inserts into (and may clear) this cache
+        const ggml_backend_meta_split_state computed = calculate_split_state();
+        auto & entry = buf_ctx->split_state_cache[key];
+        entry.first = computed;
+        memcpy(entry.second, tensor, sizeof(entry.second));
         if (buf_ctx->debug > 0) {
             std::string srcs_info;
             for (size_t i = 0; i < GGML_MAX_SRC; i++) {
@@ -1236,7 +1273,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         }
     }
 
-    ggml_backend_meta_split_state ret = buf_ctx->split_state_cache[key].first;
+    // looked up again: the debug output above recurses too, and a rehash invalidates iterators
+    ggml_backend_meta_split_state ret = (it != buf_ctx->split_state_cache.end() ? it : buf_ctx->split_state_cache.find(key))->second.first;
     GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_NONE);
 #ifndef NDEBUG
     if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
@@ -1334,7 +1372,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 
                 // The offset can be internal to the data split, in those cases the view offset should not be scaled.
                 // If however, the offset is larger than the data split then it needs to be scaled proportionally.
-                bool split_internal_offset = t_ij->view_offs <= tensor->view_src->nb[split_dim_view_src];
+                bool split_internal_offset = t_ij->view_offs < tensor->nb[split_dim] || t_ij->view_offs <= tensor->view_src->nb[split_dim_view_src];
                 for (int i = 0; i < GGML_MAX_DIMS; i++) {
                     const size_t dim_size = tensor->ne[i] * tensor->nb[i];
                     if (tensor->view_offs <= dim_size && dim_size < tensor->nb[split_dim]) {
@@ -1977,12 +2015,16 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
 
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
-    GGML_ASSERT(offset == 0);
-    GGML_ASSERT(ggml_is_contiguous(tensor));
 
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
-    GGML_ASSERT(split_state.n_segments == 1);
-    GGML_ASSERT(split_state.nr[0]      == 1);
+    const bool async_ok = offset == 0 && ggml_is_contiguous(tensor) && split_state.n_segments == 1 && split_state.nr[0] == 1 &&
+        (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 ||
+         split_state.axis == GGML_BACKEND_SPLIT_AXIS_2 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+    if (!async_ok) {
+        // layouts the async splice below does not handle: the (blocking) buffer path handles them all
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
 
     switch (split_state.axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
@@ -2368,6 +2410,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 /*.no_alloc   =*/ true,
             };
             backend_ctx->ctx.reset(ggml_init(params));
+            // the reset frees every subgraph, so recreate all max_subgraphs of them: a later graph with
+            // n_subgraphs <= max_subgraphs skips this block and must not find dangling cgraph_main pointers
             for (size_t j = 0; j < n_backends; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
                 for (size_t i = 0; i < backend_ctx->max_subgraphs; i++) {
@@ -2446,9 +2490,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             if (ggml_nelements(node) > 0) {
                 ggml_tensor * node_zero = get_node_aux(node);
+                // FILL, not SCALE by 0.0f: this slice was never computed, so its buffer holds whatever
+                // the allocator left there, and 0.0f * NaN is NaN -- which the reduction below then
+                // sums into every device.
                 node_zero->op = GGML_OP_FILL;
                 node_zero->src[0] = node; // only used for the shape, the data is not read
                 ggml_set_op_params_f32(node_zero, 0, 0.0f);
+                static bool logged_zero_slice = false;
+                if (!logged_zero_slice) {
+                    logged_zero_slice = true;
+                    GGML_LOG_DEBUG("%s: device %zu has a zero-sized slice of %s; filling its output with 0\n",
+                            __func__, j, node->name);
+                }
                 node_zero->data = node->data;
                 node_zero->buffer = node->buffer;
                 node_zero->flags |= GGML_TENSOR_FLAG_COMPUTE;

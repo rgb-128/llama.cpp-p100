@@ -54,8 +54,8 @@ llama_memory_recurrent::llama_memory_recurrent(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 6u : 5u)*n_layer*ggml_tensor_overhead()),
+                // r and s per layer, plus the separate mirrored conv row (PLE or inkling2 post-conv) where the model has one
+                /*.mem_size   =*/ size_t(((hparams.ple_conv_state() > 0 || hparams.n_sconv_post_channels > 0) ? 6u : 5u)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -136,12 +136,17 @@ llama_memory_recurrent::llama_memory_recurrent(
             spgb_l[i] = spgb;
         }
 
-        // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
+        // the PLE / post-conv history needs its own row: Meta must mirror it while the per-head conv state next door stays split
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
             // rs_replay: [channels, window + n_pend], like r
             const int64_t n_win_p  = (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size;
             const int64_t n_embd_p = this->rs_replay ? hparams.ple_conv_state()/n_win_p*(n_win_p + n_pend) : hparams.ple_conv_state();
 
+            ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, n_embd_p, n_rows);
+            ggml_format_name(p, "cache_ple_r_l%d", i);
+            p_l[i] = p;
+        } else if (hparams.n_sconv_post_channels > 0) {
+            const int64_t n_embd_p = (int64_t) hparams.n_sconv_post_channels * (hparams.n_shortconv_l_cache - 1);
             ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, n_embd_p, n_rows);
             ggml_format_name(p, "cache_ple_r_l%d", i);
             p_l[i] = p;

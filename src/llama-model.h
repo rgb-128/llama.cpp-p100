@@ -879,6 +879,7 @@ struct llama_model {
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
+    struct ggml_tensor * output_draft    = nullptr; // MTP draft head: the first rows of output (LLAMA_MTP_DRAFT_VOCAB)
     struct ggml_tensor * output_norm_enc = nullptr;
 
 
@@ -1099,6 +1100,9 @@ struct llama_model {
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
+
+    // physical weight layer backing logical cache slot il (differs for looped architectures)
+    virtual int layer_phys(int il) const { return il; }
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
