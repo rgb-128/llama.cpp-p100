@@ -317,6 +317,209 @@ static void top_k_argsort_cuda(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+// Partial warp-shuffle Top-K for small k (<= 16) on CUDA 12.x builds without cub::DeviceTopK.
+// Uses CUB's monotonic uint32 float key and ascending-index tie break (bit-identical to CUB radix sort).
+#define CUDA_TOP_K_BLOCK      256
+#define CUDA_TOP_K_WARPS      (CUDA_TOP_K_BLOCK / 32)
+#define CUDA_TOP_K_MAX_K      16
+#define CUDA_TOP_K_MAX_BLOCKS 128
+#define CUDA_TOP_K_MIN_NCOLS  4096
+#define CUDA_TOP_K_MAX_ELEMS  16
+#define CUDA_TOP_K_MERGE      ((CUDA_TOP_K_WARPS * CUDA_TOP_K_MAX_K + 31) / 32)
+
+static __device__ __forceinline__ uint32_t top_k_key(const float v) {
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+static __device__ __forceinline__ uint64_t top_k_pack(const uint32_t k32, const int i32) {
+    return ((uint64_t) k32 << 32) | (uint32_t) ~(uint32_t) i32;
+}
+
+static __device__ __forceinline__ void top_k_warp_max(uint64_t & p) {
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+        const uint64_t o = __shfl_xor_sync(0xffffffffu, p, s);
+        p = o > p ? o : p;
+    }
+}
+
+template <int ELEMS>
+static __global__ void __launch_bounds__(CUDA_TOP_K_BLOCK)
+    k_top_k_stage1(const float * __restrict__ x, uint64_t * __restrict__ out,
+                   const int ncols, const int k) {
+    __shared__ uint64_t sp[CUDA_TOP_K_WARPS * CUDA_TOP_K_MAX_K];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    const float * row   = x + (int64_t) blockIdx.y * ncols;
+    const int     wbase = blockIdx.x * (CUDA_TOP_K_BLOCK * ELEMS) + warp * (32 * ELEMS);
+
+    uint64_t p[ELEMS];
+#pragma unroll
+    for (int e = 0; e < ELEMS; ++e) {
+        const int i = wbase + e * 32 + lane;
+        p[e] = i < ncols ? top_k_pack(top_k_key(row[i]), i) : 0ull;
+    }
+
+    for (int r = 0; r < k; ++r) {
+        uint64_t b = 0;
+#pragma unroll
+        for (int e = 0; e < ELEMS; ++e) { b = p[e] > b ? p[e] : b; }
+        top_k_warp_max(b);
+        if (lane == 0) {
+            sp[warp * k + r] = b;
+        }
+#pragma unroll
+        for (int e = 0; e < ELEMS; ++e) { if (p[e] == b) { p[e] = 0ull; } }
+    }
+    __syncthreads();
+
+    if (warp != 0) {
+        return;
+    }
+    const int M = CUDA_TOP_K_WARPS * k;
+    uint64_t c[CUDA_TOP_K_MERGE];
+#pragma unroll
+    for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) {
+        const int i = e * 32 + lane;
+        c[e] = i < M ? sp[i] : 0ull;
+    }
+    uint64_t * o = out + ((int64_t) blockIdx.y * gridDim.x + blockIdx.x) * k;
+    for (int r = 0; r < k; ++r) {
+        uint64_t b = 0;
+#pragma unroll
+        for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) { b = c[e] > b ? c[e] : b; }
+        top_k_warp_max(b);
+        if (lane == 0) {
+            o[r] = b;
+        }
+#pragma unroll
+        for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) { if (c[e] == b) { c[e] = 0ull; } }
+    }
+}
+
+template <int ELEMS>
+static __global__ void __launch_bounds__(CUDA_TOP_K_BLOCK)
+    k_top_k_stage2(const uint64_t * __restrict__ in, int * __restrict__ dst,
+                   const int ncand, const int k) {
+    __shared__ uint64_t sp[CUDA_TOP_K_WARPS * CUDA_TOP_K_MAX_K];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    const uint64_t * cp = in + (int64_t) blockIdx.y * ncand;
+
+    uint64_t p[ELEMS];
+#pragma unroll
+    for (int e = 0; e < ELEMS; ++e) {
+        const int i = warp * (32 * ELEMS) + e * 32 + lane;
+        p[e] = i < ncand ? cp[i] : 0ull;
+    }
+
+    for (int r = 0; r < k; ++r) {
+        uint64_t b = 0;
+#pragma unroll
+        for (int e = 0; e < ELEMS; ++e) { b = p[e] > b ? p[e] : b; }
+        top_k_warp_max(b);
+        if (lane == 0) {
+            sp[warp * k + r] = b;
+        }
+#pragma unroll
+        for (int e = 0; e < ELEMS; ++e) { if (p[e] == b) { p[e] = 0ull; } }
+    }
+    __syncthreads();
+
+    if (warp != 0) {
+        return;
+    }
+    const int M = CUDA_TOP_K_WARPS * k;
+    uint64_t c[CUDA_TOP_K_MERGE];
+#pragma unroll
+    for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) {
+        const int i = e * 32 + lane;
+        c[e] = i < M ? sp[i] : 0ull;
+    }
+    int * out = dst + (int64_t) blockIdx.y * k;
+    for (int r = 0; r < k; ++r) {
+        uint64_t b = 0;
+#pragma unroll
+        for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) { b = c[e] > b ? c[e] : b; }
+        top_k_warp_max(b);
+        if (lane == 0) {
+            out[r] = (int) ~(uint32_t) b;
+        }
+#pragma unroll
+        for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) { if (c[e] == b) { c[e] = 0ull; } }
+    }
+}
+
+static bool top_k_partial_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
+                               const int ncols, const int nrows, const int k, cudaStream_t stream) {
+    static const bool disable = getenv("GGML_CUDA_DISABLE_TOP_K_PARTIAL") != nullptr &&
+                                atoi(getenv("GGML_CUDA_DISABLE_TOP_K_PARTIAL")) != 0;
+    if (disable || k < 1 || k > CUDA_TOP_K_MAX_K || ncols < CUDA_TOP_K_MIN_NCOLS || nrows < 1) {
+        return false;
+    }
+
+    int elems = 1;
+    while (elems < CUDA_TOP_K_MAX_ELEMS &&
+           (int64_t) ncols > (int64_t) CUDA_TOP_K_BLOCK * elems * CUDA_TOP_K_MAX_BLOCKS) {
+        elems *= 2;
+    }
+    if ((int64_t) ncols > (int64_t) CUDA_TOP_K_BLOCK * elems * CUDA_TOP_K_MAX_BLOCKS) {
+        return false;
+    }
+
+    const int stripe = CUDA_TOP_K_BLOCK * elems;
+    const int nb     = (ncols + stripe - 1) / stripe;
+    const int ncand  = nb * k;
+
+    int elems2 = 1;
+    while (elems2 < CUDA_TOP_K_MAX_ELEMS && ncand > CUDA_TOP_K_BLOCK * elems2) {
+        elems2 *= 2;
+    }
+    if (ncand > CUDA_TOP_K_BLOCK * elems2) {
+        return false;
+    }
+
+    ggml_cuda_pool_alloc<uint64_t> cand_alloc(pool, (size_t) ncand * nrows);
+
+    const dim3 g1(nb, nrows, 1);
+    const dim3 g2(1,  nrows, 1);
+
+#define CUDA_TOP_K_LAUNCH1(E) \
+    case E: k_top_k_stage1<E><<<g1, CUDA_TOP_K_BLOCK, 0, stream>>>(src, cand_alloc.get(), ncols, k); break
+    switch (elems) {
+        CUDA_TOP_K_LAUNCH1(1);
+        CUDA_TOP_K_LAUNCH1(2);
+        CUDA_TOP_K_LAUNCH1(4);
+        CUDA_TOP_K_LAUNCH1(8);
+        CUDA_TOP_K_LAUNCH1(16);
+        default: return false;
+    }
+#undef CUDA_TOP_K_LAUNCH1
+
+#define CUDA_TOP_K_LAUNCH2(E) \
+    case E: k_top_k_stage2<E><<<g2, CUDA_TOP_K_BLOCK, 0, stream>>>(cand_alloc.get(), dst, ncand, k); break
+    switch (elems2) {
+        CUDA_TOP_K_LAUNCH2(1);
+        CUDA_TOP_K_LAUNCH2(2);
+        CUDA_TOP_K_LAUNCH2(4);
+        CUDA_TOP_K_LAUNCH2(8);
+        CUDA_TOP_K_LAUNCH2(16);
+        default: return false;
+    }
+#undef CUDA_TOP_K_LAUNCH2
+
+    return true;
+}
+
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -332,6 +535,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(CUB_TOP_K_AVAILABLE)
+    if (ncols <= INT_MAX && nrows <= INT_MAX && k <= INT_MAX &&
+        top_k_partial_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream)) {
+        return;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(CUB_TOP_K_AVAILABLE)
 
     const int device = ggml_cuda_get_device();
 

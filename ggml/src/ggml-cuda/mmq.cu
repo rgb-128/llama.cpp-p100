@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "mmid-f16-p100.cuh"
 
 #include <cstdint>
 
@@ -307,6 +308,10 @@ void ggml_cuda_mul_mat_q(
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        return;
+    }
+
+    if (ggml_cuda_mmid_f16_p100_try(ctx, src0, src1, ids, dst, fusion)) {
         return;
     }
 

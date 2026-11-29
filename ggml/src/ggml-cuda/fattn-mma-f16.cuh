@@ -1865,8 +1865,12 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t s11,  const int32_t s12,  const int64_t s13,
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t s31,  const int64_t s32,  const int64_t s33) {
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const float   * bias_table_ptr,
+        const int32_t * bias_indices_ptr,
+        const int32_t bias_s1, const int64_t bias_s2, const int64_t bias_idx_s1) {
     ggml_cuda_pdl_sync(); // TODO optimize placement
+    GGML_UNUSED_VARS(bias_table_ptr, bias_indices_ptr, bias_s1, bias_s2, bias_idx_s1);
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());

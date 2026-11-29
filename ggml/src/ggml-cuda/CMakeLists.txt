@@ -18,6 +18,16 @@ find_package(CUDAToolkit)
 if (CUDAToolkit_FOUND)
     message(STATUS "CUDA Toolkit found")
 
+    if (DEFINED CMAKE_CUDA_ARCHITECTURES AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
+        foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+            if (_arch MATCHES "^6[01](-real|-virtual)?$")
+                message(FATAL_ERROR
+                    "CUDA Toolkit ${CUDAToolkit_VERSION} dropped native Pascal (sm_60/sm_61) compilation. "
+                    "Install CUDA Toolkit 12.x (e.g. 12.4-12.9) and pass -DCMAKE_CUDA_COMPILER=/path/to/cuda-12.x/bin/nvcc.")
+            endif()
+        endforeach()
+    endif()
+
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         # native == GPUs available at build time
         # 50     == Maxwell, lowest CUDA 12 standard
@@ -112,6 +122,39 @@ if (CUDAToolkit_FOUND)
     endif()
     message(STATUS "Using CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} CMAKE_CUDA_ARCHITECTURES_NATIVE=${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
 
+    set(_ggml_cuda_has_pascal FALSE)
+    set(_ggml_cuda_only_sm60  TRUE)
+    list(LENGTH CMAKE_CUDA_ARCHITECTURES _ggml_cuda_arch_count)
+    if (_ggml_cuda_arch_count EQUAL 0)
+        set(_ggml_cuda_only_sm60 FALSE)
+    endif()
+    foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        if (_arch MATCHES "^6[01](-real|-virtual)?$")
+            set(_ggml_cuda_has_pascal TRUE)
+        endif()
+        if (NOT _arch MATCHES "^60(-real|-virtual)?$")
+            set(_ggml_cuda_only_sm60 FALSE)
+        endif()
+    endforeach()
+    if (_ggml_cuda_has_pascal)
+        if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
+            message(FATAL_ERROR
+                "CUDA Toolkit ${CUDAToolkit_VERSION} dropped native Pascal (sm_60/sm_61) compilation. "
+                "Install CUDA Toolkit 12.x (e.g. 12.4-12.9) and pass -DCMAKE_CUDA_COMPILER=/path/to/cuda-12.x/bin/nvcc.")
+        endif()
+        if (_ggml_cuda_arch_count GREATER 1)
+            message(WARNING
+                "Multi-architecture CUDA build (${CMAKE_CUDA_ARCHITECTURES}) disables single-arch Pascal (sm_60/sm_61) "
+                "fast paths because kernels gate on __CUDA_ARCH_LIST__ == 600 / 610. "
+                "Pass -DCMAKE_CUDA_ARCHITECTURES=60 (Tesla P100) or -DCMAKE_CUDA_ARCHITECTURES=61 (P40/1080 Ti) alone.")
+        endif()
+    endif()
+    if (GGML_CUDA_P100_SASS_BLOBS AND NOT _ggml_cuda_only_sm60)
+        message(WARNING
+            "GGML_CUDA_P100_SASS_BLOBS=ON only applies to single-arch sm_60 (Tesla P100) builds "
+            "(current CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}).")
+    endif()
+
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
@@ -153,6 +196,11 @@ if (CUDAToolkit_FOUND)
 
     if (GGML_CUDA_NO_PEER_COPY)
         add_compile_definitions(GGML_CUDA_NO_PEER_COPY)
+    endif()
+
+    if (GGML_CUDA_P100_SASS_BLOBS)
+        add_compile_definitions(GGML_CUDA_P100_SASS_BLOBS)
+        message(STATUS "P100 precompiled sm_60 SASS cubin blobs enabled (opt-in)")
     endif()
 
     if (GGML_CUDA_CCCL_VERSION)

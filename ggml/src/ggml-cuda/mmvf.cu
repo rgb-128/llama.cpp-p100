@@ -932,6 +932,11 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 if (cc >= GGML_CUDA_CC_TURING) {
                     return ne11 <= 4;
                 }
+                if (cc < GGML_CUDA_CC_VOLTA) {
+                    // Pascal and older have no tensor cores; keep F32 routers / GDN gates
+                    // on MMVF up to MMVF_MAX_BATCH_SIZE (8) instead of cuBLAS SGEMM on spec verify.
+                    return ne11 <= MMVF_MAX_BATCH_SIZE;
+                }
                 return ne11 <= 3;
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {
                 if (fp32_mma_hardware_available(cc)) {

@@ -5455,7 +5455,11 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
         GGML_ASSERT(q->ne[3] == v->ne[3]);
     }
 
-    if (mask) {
+    if (mask && mask->type == GGML_TYPE_I32) {
+        // compact causal mask: mask[i] = number of leading keys query i keeps; every later key is -inf
+        GGML_ASSERT(ggml_is_contiguous(mask));
+        GGML_ASSERT(mask->ne[0] >= q->ne[1] && mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1);
+    } else if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16);
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));

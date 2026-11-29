@@ -14,6 +14,21 @@ struct ggml_cuda_gated_delta_net_fused_cache {
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// Variant with beta = sigmoid(x) folded into the prologue. cache behaves as before (nullptr disables it).
+// With fuse_beta_sigmoid the kernel reads dst->src[4]->src[0], applies sigmoid, and writes dst->src[4]->data.
+void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                        const ggml_cuda_gated_delta_net_fused_cache * cache,
+                                        bool fuse_beta_sigmoid);
+
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
+
+// Recurrent-state gather fused into the kernel. build_rs gathers each sequence's state from its cache
+// slot with a GET_ROWS (a ~3 MB copy per layer for this model) whose only consumer is the gated delta
+// net. The graph executor skips such a GET_ROWS and registers it here; the kernel then reads the state
+// in place through the row index (on the device, no sync). See ggml_cuda_try_gdn_state_gather.
+void ggml_cuda_gdn_gather_reset();
+bool ggml_cuda_gdn_gather_register(const ggml_tensor * gdn, const float * base, const int32_t * idx, int64_t row,
+                                   int64_t n, cudaStream_t stream);
+bool ggml_cuda_gdn_gather_lookup(const ggml_tensor * consumer, const float ** base, const int32_t ** idx, int64_t * row);
