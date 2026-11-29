@@ -74,6 +74,10 @@ void ggml_cuda_p60_mega_moe_t(ggml_backend_cuda_context & ctx, const ggml_cuda_p
 void ggml_cuda_p60_mega_gdn_t(ggml_backend_cuda_context & ctx, const ggml_cuda_p60_mega_gdn_args & args, int n_tokens, int n_snap,
         int64_t cs_slot, int64_t ss_slot);
 
+// Returns true if node i starts a persistent sm_60 layer half (dry-run match).
+// Used by GGML_CUDA_FUSE_ADD_NORM so a trailing ADD never consumes a persistent half's leading RMS_NORM.
+bool ggml_cuda_p60_mega_matches_at(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i);
+
 // dense q8_0 MUL_MAT with K = 2048 and 2..6 columns (MTP verify: output layer, attention projections), fp16 x scaled
 // as in mmvq-p60. Returns false if not applicable. Needs GGML_CUDA_P60_MEGA (on by default); GGML_CUDA_P60_Q8T=0 disables it.
 bool ggml_cuda_p60_mul_mat_q8_0_t(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

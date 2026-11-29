@@ -1,6 +1,8 @@
 #include "mmvq.cuh"
 #include "mmvq-f16.cuh"
 #include "mmvq-gp100.cuh"
+#include "p60-fast-mv.cuh"
+#include "p60-mega.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -2364,6 +2366,22 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne11a = ids ? ne11 : ggml_cuda_active_cols(ne11);
     const int64_t ne1a  = ids ? ne1  : (ne11a < ne11 ? ne11a : ne1);
 
+    // GP100 (sm_60): small-K MUL_MAT_ID (K=128/256) for Q2_0/IQ4_NL (4 lanes/row, 8 rows/warp, zero q8_1).
+    if (ids && !fusion && ggml_cuda_p60_mmid_smallk_try(ctx, src0, src1, ids, dst)) {
+        return;
+    }
+
+    // GP100 (sm_60): zero-repack coalesced SMEM-staged Q8_0 (NC=1..8, any K % 32 == 0, incl. 320/640/10240)
+    // and opt-in 53-word Q6_K directly against FP32 (zero q8_1 quantize launch).
+    if (!ids && !fusion && ne11a >= 1 && ne11a <= 8) {
+        if (ggml_cuda_p60_mv_q8_0_try(ctx, src0, src1, dst, ne11a)) {
+            return;
+        }
+        if (ne11a == 1 && ggml_cuda_p60_mv_q6_k_try(ctx, src0, src1, dst, ne11a)) {
+            return;
+        }
+    }
+
     // GP100 (sm_60): subnormal-fp16 matvec (up to 517 GB/s on Q4_K, ~10x closer to FP64 than q8_1)
     if (ne11a == ne11 && ggml_cuda_gp100_mmvq_supported(ggml_cuda_info().devices[ctx.device].cc, src0, src1, ids, dst, fusion)) {
         ggml_cuda_gp100_mmvq(ctx, src0, src1, dst, fusion);
@@ -2372,6 +2390,13 @@ void ggml_cuda_mul_mat_vec_q(
 
     // Pascal: fp16 path for the verify widths where it is faster (mmvq-f16.cu)
     if (!ids && !fusion && ggml_cuda_mmvq_f16_try(ctx, src0, src1, dst, ne11a)) {
+        return;
+    }
+
+    // Pascal sm_60: multi-column Q8_0 (K=2048, T=2..6, e.g. 248K MTP verify LM head)
+    if (!ids && !fusion && ne11a == ne11 && src0->type == GGML_TYPE_Q8_0 && src0->ne[1] >= 2048 &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_PASCAL &&
+            ggml_cuda_p60_mul_mat_q8_0_t(ctx, src0, src1, dst)) {
         return;
     }
 

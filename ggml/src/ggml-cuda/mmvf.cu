@@ -4,6 +4,8 @@
 #include "mmvf.cuh"
 #include "mmf.cuh"
 #include "convert.cuh"
+#include "active-tokens.cuh"
+#include "p60-fast-mv.cuh"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -700,6 +702,14 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     GGML_ASSERT(         dst->type == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS;
+
+    // Pascal sm_60: vectorized uint4/float4 BF16/F32 matvec for NC=1..8 (hc_inject 10240x4, gdn 2560x12, router 2560x512).
+    if (!ids && !fusion && ne11 >= 1 && ne11 <= 8) {
+        const int64_t ne11a = ggml_cuda_active_cols(ne11);
+        if (ggml_cuda_p60_mv_narrow_f_try(ctx, src0, src1, dst, ne11a)) {
+            return;
+        }
+    }
 
     const size_t ts_src0 = ggml_type_size(src0->type);
     const size_t ts_src1 = ggml_type_size(src1->type);

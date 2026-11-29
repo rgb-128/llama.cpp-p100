@@ -541,7 +541,7 @@ static int p60_try_mega_moe(ggml_backend_cuda_context * ctx, ggml_cgraph * g, in
     a.gate_type = gate->type; a.down_type = down->type;
     a.clamp = clamp_min;
     a.il = il;
-    if (T == 1 && gate->type == GGML_TYPE_Q4_K && down->type == GGML_TYPE_Q5_K && !ggml_cuda_p60_invar()) {
+    if (T == 1 && !ggml_cuda_p60_invar()) {
         ggml_cuda_p60_mega_moe(*ctx, a);
     } else {
         ggml_cuda_p60_mega_moe_t(*ctx, a, (int) T);
@@ -579,6 +579,7 @@ static int p60_try_mega_attn(ggml_backend_cuda_context * ctx, ggml_cgraph * g, i
     }
     const ggml_tensor * qmm = nullptr, * kmm = nullptr, * vmm = nullptr, * omm = nullptr, * qn = nullptr, * kn = nullptr;
     const ggml_tensor * qrope = nullptr, * krope = nullptr, * ksr = nullptr, * vsr = nullptr, * fa = nullptr, * gmul = nullptr;
+    const ggml_tensor * omm_out = nullptr, * res_in = nullptr;
     float eps_q = -1.0f, eps_k = -1.0f;
     for (int k = i + 2; k < e; k++) {
         const ggml_tensor * t = g->nodes[k];
@@ -626,6 +627,19 @@ static int p60_try_mega_attn(ggml_backend_cuda_context * ctx, ggml_cgraph * g, i
             case GGML_OP_UNARY:
                 if (ggml_get_unary_op(t) != GGML_UNARY_OP_SIGMOID) P60_MEGA_FAIL;
                 break;
+            case GGML_OP_GET_ROWS:
+                // Final layer (il == n_layer - 1) crops attn_output and residual via out_ids.
+                // For single-token decode (T == 1, 1 output row), row 0 is the only valid index so
+                // GET_ROWS is an exact identity copy.
+                if (norm->src[0]->ne[1] == 1 && t->type == GGML_TYPE_F32 && t->ne[1] == 1 &&
+                        t->src[1] && t->src[1]->type == GGML_TYPE_I32 && ggml_nelements(t->src[1]) == 1) {
+                    if      (omm && t->src[0] == omm && !omm_out)       omm_out = t;
+                    else if (t->src[0] == norm->src[0] && !res_in)      res_in  = t;
+                    else P60_MEGA_FAIL;
+                } else {
+                    P60_MEGA_FAIL;
+                }
+                break;
             default:
                 P60_MEGA_FAIL;
         }
@@ -637,7 +651,8 @@ static int p60_try_mega_attn(ggml_backend_cuda_context * ctx, ggml_cgraph * g, i
         P60_MEGA_FAIL;
     }
     if (!qmm || !kmm || !vmm || !omm || !qn || !kn || !qrope || !krope || !ksr || !vsr || !fa || !gmul || eps_q < 0.0f || eps_k < 0.0f ||
-            T < 1 || T > 6 || add->src[1] != norm->src[0] || add->src[0] != omm || omm->src[1] != gmul) {
+            T < 1 || T > 6 || (omm_out != nullptr) != (res_in != nullptr) ||
+            add->src[1] != (res_in ? res_in : norm->src[0]) || add->src[0] != (omm_out ? omm_out : omm) || omm->src[1] != gmul) {
         P60_MEGA_FAIL;
     }
     const int32_t * rp = (const int32_t *) qrope->op_params;

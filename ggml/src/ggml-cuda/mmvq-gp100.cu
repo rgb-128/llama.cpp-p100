@@ -1433,6 +1433,10 @@ bool ggml_cuda_gp100_mmvq_supported(const int cc, const ggml_tensor * src0, cons
         const char * e = getenv("GGML_CUDA_GP100_Q6K");
         return e != nullptr && atoi(e) != 0;
     }();
+    static const bool iq4xs_enabled = []() {
+        const char * e = getenv("GGML_CUDA_GP100_IQ4XS");
+        return e != nullptr && atoi(e) != 0;
+    }();
     if (disabled || ids) {
         return false;
     }
@@ -1448,12 +1452,18 @@ bool ggml_cuda_gp100_mmvq_supported(const int cc, const ggml_tensor * src0, cons
     //   - Q4_K: 1..8 cols (wins +21% over mmvq-f16 on multi-col verify, ties n=1 + shares norm-prep cache)
     //   - Q5_K: 1 col only (mmvq-f16 wins +32% on n=2..8)
     //   - Q8_0: 1 col only (K-split wins on narrow rows + shares norm-prep cache; mmvq-f16 wins +55% on n=2..8)
+    //   - IQ4_XS: 1 col + fused gate/up SwiGLU at R=4/R=2 (avoids register spill & beats XMAD vecdotq on 27B)
     //   - Q6_K: opt-in (GGML_CUDA_GP100_Q6K=1) wide LM head (nrows >= 32768, 1 col)
-    //   - Q3_K / IQ4_XS / IQ4_NL stay on vecdotq-p100 / mmvq-f16 (+17% to +93% faster).
+    //   - Q3_K / IQ4_NL stay on vecdotq-p100 / mmvq-f16.
     switch (src0->type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q8_0:
+            break;
+        case GGML_TYPE_IQ4_XS:
+            if (!iq4xs_enabled) {
+                return false;
+            }
             break;
         case GGML_TYPE_Q6_K:
             if (!q6k_head_enabled || fusion || src0->ne[1] < 32768) {
@@ -1472,7 +1482,7 @@ bool ggml_cuda_gp100_mmvq_supported(const int cc, const ggml_tensor * src0, cons
            src1->ne[3] == 1 && dst->nb[0] == sizeof(float) &&
            src0->ne[2] == 1 && src0->ne[3] == 1 && src1->nb[0] == sizeof(float) &&
            src0->ne[0] % QK_K == 0 && src0->nb[1] % 2 == 0 && (uintptr_t) src0->data % 16 == 0 &&
-           (src0->type == GGML_TYPE_Q6_K || src0->nb[1] % 16 == 0);
+           (src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS || src0->nb[1] % 16 == 0);
 }
 
 typedef void (*gp100_mmvq_kernel_t)(const void *, const void *, const half *, const float2 *, const float *, float *, int, int, int);
@@ -1531,6 +1541,12 @@ static void gp100_dispatch_r(const ggml_type type, const void * W, const void * 
     switch (type) {
         case GGML_TYPE_Q4_K:   GP100_LAUNCH((gp100_mmvq_kq<GGML_TYPE_Q4_K, R, GLU>)); break;
         case GGML_TYPE_Q5_K:   GP100_LAUNCH((gp100_mmvq_kq<GGML_TYPE_Q5_K, R, GLU>)); break;
+        case GGML_TYPE_IQ4_XS:
+            if constexpr (R <= 4) {
+                GP100_LAUNCH((gp100_mmvq_iq4_xs<R, GLU>));
+                break;
+            }
+            GGML_ABORT("IQ4_XS supports at most 4 rows per warp");
         case GGML_TYPE_Q8_0:
             if constexpr (R <= 4) {
                 GP100_LAUNCH_B32(GGML_TYPE_Q8_0);
@@ -1554,13 +1570,13 @@ static void gp100_dispatch(const ggml_type type, const void * W, const void * G,
                            const float * s16, float * dst, const int nrows, const int nsb, const int stride_row, cudaStream_t stream) {
     int R = gp100_rows_override(nrows, GLU);
     const bool q6k_wide = type == GGML_TYPE_Q6_K && !GLU && nrows >= 32768;
-    if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q3_K) {
-        R = std::min(R, q6k_wide ? 8 : (GLU ? 2 : 4)); // shared staging: 4 warps x RT rows x 896 (Q6_K) or 1088 (Q8_0) bytes
+    if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ4_XS) {
+        R = std::min(R, q6k_wide ? 8 : (GLU ? 2 : 4)); // shared staging / register budget
     }
     if (R == 0) {
         if (q6k_wide) {
             R = 8;
-        } else if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q3_K) {
+        } else if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ4_XS) {
             R = GLU ? 2 : 4;
         } else if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
             R = nrows < 2048 ? 1 : (GLU ? 2 : 4);

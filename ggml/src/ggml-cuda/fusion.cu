@@ -1992,6 +1992,20 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
+bool ggml_cuda_p60_mega_matches_at(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i < 0 || i >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
+        return false;
+    }
+    static const bool p60_mega_enabled = getenv("GGML_CUDA_P60_MEGA") == nullptr || atoi(getenv("GGML_CUDA_P60_MEGA")) != 0;
+    if (!p60_mega_enabled || ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL) {
+        return false;
+    }
+    static const bool p60_attn_enabled = getenv("GGML_CUDA_P60_ATTN") == nullptr || atoi(getenv("GGML_CUDA_P60_ATTN")) != 0;
+    return p60_try_mega_gdn(cuda_ctx, cgraph, i, true) > 0 ||
+           p60_try_mega_moe(cuda_ctx, cgraph, i, true) > 0 ||
+           (p60_attn_enabled && p60_try_mega_attn(cuda_ctx, cgraph, i, true) > 0);
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;

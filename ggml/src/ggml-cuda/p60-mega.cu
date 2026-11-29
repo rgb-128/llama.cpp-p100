@@ -18,7 +18,7 @@ constexpr int HK = 16, HV = 32, SD = 128, QKV = 2 * HK * SD + HV * SD, VD = HV *
 constexpr int Q8_ROW_D = D / 32 * 34, Q8_ROW_V = VD / 32 * 34, CHUNK = 1088; // 32 q8_0 blocks
 // MoE
 constexpr int NE = 256, NU = 8, FF = 512;
-constexpr int Q4K_ROW = D / 256 * 144, Q5K_ROW = FF / 256 * 176, Q8_ROW_F = FF / 32 * 34;
+constexpr int Q4K_ROW = D / 256 * 144, Q5K_ROW_D = D / 256 * 176, Q5K_ROW = FF / 256 * 176, Q6K_ROW = FF / 256 * 210, Q8_ROW_F = FF / 32 * 34;
 
 // ---------------- common device helpers ----------------
 
@@ -48,13 +48,6 @@ __device__ __forceinline__ float4 bytes_f(unsigned u, float bias) {
 }
 __device__ __forceinline__ float dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 __device__ __forceinline__ float silu_f(float v) { return v / (1.f + __expf(-v)); }
-
-__device__ __forceinline__ void stage_row(uint8_t * dst, const char * src, int bytes, int lane) {
-    for (int i = lane; i < bytes / 16; i += 32) {
-        ((int4 *) dst)[i] = __ldg((const int4 *) src + i);
-    }
-    __syncwarp();
-}
 
 // one q8_0 block (34 B, 2 B aligned in smem) against x[32 * xblk ...] in py (PYL) or px layout
 template <bool PYL>
@@ -193,18 +186,20 @@ __device__ __forceinline__ float dot_q4k(const q4_ld & L, const float * xs, int 
 }
 
 // q5_K superblock, 64-weight chunk q against act (px layout), base = element index of the chunk
-__device__ __forceinline__ float dot_q5k(const char * b, int q, const float * act, int base) {
-    const int4 h  = __ldg((const int4 *) b);
-    const int4 ha = __ldg((const int4 *) (b + 16));
-    const int4 hb = __ldg((const int4 *) (b + 32));
-    const int4 qa = __ldg((const int4 *) (b + 48 + 32 * q));
-    const int4 qb = __ldg((const int4 *) (b + 64 + 32 * q));
-    const half2 dm = __halves2half2(__ushort_as_half(h.x & 0xFFFF), __ushort_as_half(h.x >> 16));
+struct q5_ld { int4 h, ha, hb, qa, qb; };
+__device__ __forceinline__ q5_ld load_q5k_blk(const char * b, int q) {
+    return {__ldg((const int4 *) b), __ldg((const int4 *) (b + 16)), __ldg((const int4 *) (b + 32)),
+            __ldg((const int4 *) (b + 48 + 32 * q)), __ldg((const int4 *) (b + 64 + 32 * q))};
+}
+__device__ __forceinline__ float dot_q5k_ld(const q5_ld & L, int q, const float * act, int base) {
+    const half2 dm = __halves2half2(__ushort_as_half(L.h.x & 0xFFFF), __ushort_as_half(L.h.x >> 16));
     int s0, m0, s1, m1;
-    scale_min_k4(2 * q, h.y, h.z, h.w, s0, m0);
-    scale_min_k4(2 * q + 1, h.y, h.z, h.w, s1, m1);
-    const unsigned w[8]  = {(unsigned) qa.x, (unsigned) qa.y, (unsigned) qa.z, (unsigned) qa.w, (unsigned) qb.x, (unsigned) qb.y, (unsigned) qb.z, (unsigned) qb.w};
-    const unsigned hh[8] = {(unsigned) ha.x, (unsigned) ha.y, (unsigned) ha.z, (unsigned) ha.w, (unsigned) hb.x, (unsigned) hb.y, (unsigned) hb.z, (unsigned) hb.w};
+    scale_min_k4(2 * q, L.h.y, L.h.z, L.h.w, s0, m0);
+    scale_min_k4(2 * q + 1, L.h.y, L.h.z, L.h.w, s1, m1);
+    const unsigned w[8]  = {(unsigned) L.qa.x, (unsigned) L.qa.y, (unsigned) L.qa.z, (unsigned) L.qa.w,
+                            (unsigned) L.qb.x, (unsigned) L.qb.y, (unsigned) L.qb.z, (unsigned) L.qb.w};
+    const unsigned hh[8] = {(unsigned) L.ha.x, (unsigned) L.ha.y, (unsigned) L.ha.z, (unsigned) L.ha.w,
+                            (unsigned) L.hb.x, (unsigned) L.hb.y, (unsigned) L.hb.z, (unsigned) L.hb.w};
     const unsigned bl = 2 * q, bh = 2 * q + 1;
     float a0 = 0.f, a1 = 0.f, x0 = 0.f, x1 = 0.f;
 #pragma unroll
@@ -217,6 +212,57 @@ __device__ __forceinline__ float dot_q5k(const char * b, int q, const float * ac
         x1 += hi.x + hi.y + hi.z + hi.w;
     }
     return __low2float(dm) * (s0 * a0 + s1 * a1) - __high2float(dm) * (m0 * x0 + m1 * x1);
+}
+__device__ __forceinline__ q5_ld load_q5k_row(const char * row, int lane) {
+    return load_q5k_blk(row + (lane >> 2) * 176, lane & 3);
+}
+__device__ __forceinline__ float dot_q5k_row(const q5_ld & L, const float * xs, int lane) {
+    const int sb = lane >> 2, q = lane & 3;
+    return dot_q5k_ld(L, q, xs, sb * 256 + 64 * q);
+}
+
+// q6_K superblock (210 B, 2 B aligned), 64-weight chunk q against act (px layout)
+struct q6_ld { unsigned ql[17], qh[9], sc[2]; unsigned short d; unsigned sh; };
+__device__ __forceinline__ q6_ld load_q6k_blk(const char * b, int q) {
+    const int n = q >> 1, part = q & 1;
+    const unsigned * ql = (const unsigned *) ((uintptr_t) (b + 64 * n) & ~(uintptr_t) 3);
+    const unsigned * qh = (const unsigned *) ((uintptr_t) (b + 128 + 32 * n) & ~(uintptr_t) 3);
+    const unsigned * sc = (const unsigned *) ((uintptr_t) (b + 192 + 8 * n + 4 * part) & ~(uintptr_t) 3);
+    const bool mis = ((uintptr_t) b) & 2;
+    q6_ld L;
+#pragma unroll
+    for (int k = 0; k < 16; k++) L.ql[k] = __ldg(ql + k);
+    L.ql[16] = mis ? __ldg(ql + 16) : 0u;
+#pragma unroll
+    for (int k = 0; k < 8; k++) L.qh[k] = __ldg(qh + k);
+    L.qh[8] = mis ? __ldg(qh + 8) : 0u;
+    L.sc[0] = __ldg(sc);
+    L.sc[1] = mis ? __ldg(sc + 1) : 0u;
+    L.d  = __ldg((const unsigned short *) (b + 208));
+    L.sh = mis ? 16u : 0u;
+    return L;
+}
+__device__ __forceinline__ float dot_q6k_ld(const q6_ld & L, int q, const float * act, int base) {
+    const int ns = 4 * (q & 1);
+    const unsigned scw = __funnelshift_r(L.sc[0], L.sc[1], L.sh);
+    const float d = __half2float(__ushort_as_half(L.d));
+    float a[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const unsigned v1 = __funnelshift_r(L.ql[i],     L.ql[i + 1], L.sh);
+        const unsigned v2 = __funnelshift_r(L.ql[i + 8], L.ql[i + 9], L.sh);
+        const unsigned vh = __funnelshift_r(L.qh[i],     L.qh[i + 1], L.sh);
+        const unsigned q1 = ((v1 >> ns) & 0x0F0F0F0Fu) | (((vh >> ns)       & 0x03030303u) << 4);
+        const unsigned q2 = ((v2 >> ns) & 0x0F0F0F0Fu) | (((vh >> (ns + 2)) & 0x03030303u) << 4);
+        const float4 lo = *(const float4 *) &act[px(base + 4 * i)];
+        const float4 hi = *(const float4 *) &act[px(base + 32 + 4 * i)];
+        a[i >> 2]       += dot4(bytes_f(q1, 8388608.f + 32.f), lo);
+        a[2 + (i >> 2)] += dot4(bytes_f(q2, 8388608.f + 32.f), hi);
+    }
+    return d * ((float) (int8_t) (scw)       * a[0] +
+                (float) (int8_t) (scw >> 8)  * a[1] +
+                (float) (int8_t) (scw >> 16) * a[2] +
+                (float) (int8_t) (scw >> 24) * a[3]);
 }
 
 // ---------------- gated delta net half ----------------
@@ -232,8 +278,8 @@ struct gdn_params {
 struct conv_pre { float4 w; float s0, s1, s2; };
 
 __global__ void __launch_bounds__(NT, 1) p60_mega_gdn_kernel(const gdn_params P) {
-    __shared__ __align__(16) float xs[D + D / 32];   // normed x, py layout
-    __shared__ __align__(16) float on[VD + VD / 32]; // gated-normed recurrence output, py layout
+    __shared__ __align__(16) float   xs[D + D / 32];   // normed x, py layout
+    __shared__ __align__(16) float   on[VD + VD / 32]; // gated-normed recurrence output, py layout
     __shared__ __align__(16) uint8_t stage[NW][CHUNK];
     __shared__ float red[NW], scal[1];
     const ggml_cuda_p60_mega_gdn_args & A = P.a;
@@ -292,39 +338,60 @@ __global__ void __launch_bounds__(NT, 1) p60_mega_gdn_kernel(const gdn_params P)
     grid_sync();
 
     // phase 2: recurrence, one warp per (v head, state column); lane holds rows i = lane + 32 r
+    // 2-stage prefetch of ss_in[u + nwg] hides HBM2 read latency across the 125 MB/tok state stream.
     const float * ss_in = A.ss_base + (int64_t) A.ss_ids[0] * A.ss_row;
-    for (int u = gw; u < HV * SD; u += nwg) {
-        const int h = u / SD, col = u % SD, kh = h % HK;
-        const size_t off = (size_t) h * SD * SD + (size_t) col * SD;
-        float q[4], k[4], s[4];
+    if (gw < HV * SD) {
+        float s_cur[4];
+        {
+            const int h0 = gw / SD, col0 = gw % SD;
+            const size_t off0 = (size_t) h0 * SD * SD + (size_t) col0 * SD;
 #pragma unroll
-        for (int r = 0; r < 4; r++) {
-            q[r] = __ldcg(P.qkvc + kh * SD + 32 * r + lane);
-            k[r] = __ldcg(P.qkvc + HK * SD + kh * SD + 32 * r + lane);
-            s[r] = ss_in[off + 32 * r + lane];
+            for (int r = 0; r < 4; r++) {
+                s_cur[r] = ss_in[off0 + 32 * r + lane];
+            }
         }
-        const float vcol = __ldcg(P.qkvc + 2 * HK * SD + h * SD + col);
-        const float g = expf(__ldcg(P.gb + h)), beta = __ldcg(P.gb + HV + h);
-        const float iq = rsqrtf(wsum(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) / SD + A.eps_l2) * A.scale_l2;
-        const float ik = rsqrtf(wsum(k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3]) / SD + A.eps_l2) * A.scale_l2;
-        float kv = 0.f;
+        for (int u = gw; u < HV * SD; u += nwg) {
+            const int h = u / SD, col = u % SD, kh = h % HK;
+            const size_t off = (size_t) h * SD * SD + (size_t) col * SD;
+            float q[4], k[4];
 #pragma unroll
-        for (int r = 0; r < 4; r++) {
-            q[r] *= iq; k[r] *= ik;
-            kv += s[r] * k[r];
-        }
-        kv = wsum(kv);
-        const float delta = (vcol - g * kv) * beta;
-        float at = 0.f;
+            for (int r = 0; r < 4; r++) {
+                q[r] = __ldcg(P.qkvc + kh * SD + 32 * r + lane);
+                k[r] = __ldcg(P.qkvc + HK * SD + kh * SD + 32 * r + lane);
+            }
+            const float vcol = __ldcg(P.qkvc + 2 * HK * SD + h * SD + col);
+            const float g = expf(__ldcg(P.gb + h)), beta = __ldcg(P.gb + HV + h);
+            float s_nxt[4];
+            if (u + nwg < HV * SD) {
+                const int un = u + nwg;
+                const size_t offn = (size_t) (un / SD) * SD * SD + (size_t) (un % SD) * SD;
 #pragma unroll
-        for (int r = 0; r < 4; r++) {
-            s[r] = g * s[r] + k[r] * delta;
-            at += s[r] * q[r];
-            A.ss_out[off + 32 * r + lane] = s[r];
-        }
-        at = wsum(at);
-        if (lane == 0) {
-            P.o[h * SD + col] = at * rsqrtf((float) SD);
+                for (int r = 0; r < 4; r++) {
+                    s_nxt[r] = ss_in[offn + 32 * r + lane];
+                }
+            }
+            const float iq = rsqrtf(wsum(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) / SD + A.eps_l2) * A.scale_l2;
+            const float ik = rsqrtf(wsum(k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3]) / SD + A.eps_l2) * A.scale_l2;
+            float kv = 0.f;
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                q[r] *= iq; k[r] *= ik;
+                kv += s_cur[r] * k[r];
+            }
+            kv = wsum(kv);
+            const float delta = (vcol - g * kv) * beta;
+            float at = 0.f;
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const float sv = g * s_cur[r] + k[r] * delta;
+                at += sv * q[r];
+                A.ss_out[off + 32 * r + lane] = sv;
+                s_cur[r] = s_nxt[r];
+            }
+            at = wsum(at);
+            if (lane == 0) {
+                P.o[h * SD + col] = at * rsqrtf((float) SD);
+            }
         }
     }
     grid_sync();
@@ -368,9 +435,10 @@ struct moe_params {
 
 struct moe_res_pre { float x, sh; };
 
+template <bool GU5, bool DN6>
 __global__ void __launch_bounds__(NT, 1) p60_mega_moe_kernel(const moe_params P) {
-    __shared__ __align__(16) float xs[D + D / 16];             // normed x, px layout
-    __shared__ __align__(16) float act[NU * FF + NU * FF / 16]; // expert swiglu (px); first FF: shared swiglu
+    __shared__ __align__(16) float   xs[D + D / 16];             // normed x, px layout
+    __shared__ __align__(16) float   act[NU * FF + NU * FF / 16]; // expert swiglu (px); first FF: shared swiglu
     __shared__ __align__(16) uint8_t stage[NW][CHUNK];
     __shared__ float red[NW], scal[2], red_lg[NE], selw[NU];
     __shared__ unsigned long long red_key[64];
@@ -460,44 +528,81 @@ __global__ void __launch_bounds__(NT, 1) p60_mega_moe_kernel(const moe_params P)
     }
     __syncthreads();
 
-    // phase 2: shared down (pairs of q8_0 rows, K = 512), then expert gate/up (q4_K, next row prefetched)
+    // phase 2: shared down (pairs of q8_0 rows, K = 512, 2-stage prefetched), then expert gate/up (q4_K or q5_K, prefetched)
     constexpr int NSD = D / 2, N2 = NSD + NU * 2 * FF;
     int u = gw;
-    for (; u < NSD; u += nwg) {
-        const int r2 = 2 * u;
-        stage_row(stage[warp], A.sd + (size_t) r2 * Q8_ROW_F, 2 * Q8_ROW_F, lane);
-        const int sub = lane >> 4, blk = lane & 15;
-        float a = dot_q8_staged<false>(stage[warp] + sub * Q8_ROW_F, blk, blk, act);
-        __syncwarp();
+    if (u < NSD) {
+        auto ld_sd = [&](int uu, int4 (&buf)[3]) {
+            const int4 * p = (const int4 *) (A.sd + (size_t) (2 * uu) * Q8_ROW_F);
+            buf[0] = __ldg(p + lane);
+            buf[1] = __ldg(p + 32 + lane);
+            if (lane < 4) {
+                buf[2] = __ldg(p + 64 + lane);
+            }
+        };
+        int4 sd_cur[3], sd_nxt[3];
+        ld_sd(u, sd_cur);
+        for (; u < NSD; u += nwg) {
+            if (u + nwg < NSD) {
+                ld_sd(u + nwg, sd_nxt);
+            }
+            int4 * stg = (int4 *) stage[warp];
+            stg[lane] = sd_cur[0];
+            stg[32 + lane] = sd_cur[1];
+            if (lane < 4) {
+                stg[64 + lane] = sd_cur[2];
+            }
+            __syncwarp();
+            const int sub = lane >> 4, blk = lane & 15;
+            float a = dot_q8_staged<false>(stage[warp] + sub * Q8_ROW_F, blk, blk, act);
+            __syncwarp();
 #pragma unroll
-        for (int o = 8; o > 0; o >>= 1) {
-            a += __shfl_xor_sync(0xffffffff, a, o);
-        }
-        if (blk == 0) {
-            P.shout[r2 + sub] = a;
+            for (int o = 8; o > 0; o >>= 1) {
+                a += __shfl_xor_sync(0xffffffff, a, o);
+            }
+            if (blk == 0) {
+                P.shout[2 * u + sub] = a;
+            }
+            sd_cur[0] = sd_nxt[0]; sd_cur[1] = sd_nxt[1]; sd_cur[2] = sd_nxt[2];
         }
     }
-    auto q4row = [&](int uu) {
+    constexpr int GU_ROW = GU5 ? Q5K_ROW_D : Q4K_ROW;
+    auto gu_row = [&](int uu) {
         const int r = uu - NSD, e = r / (2 * FF), j = r % (2 * FF);
-        return (j < FF ? A.gate : A.up) + ((size_t) sel[e] * FF + (j % FF)) * Q4K_ROW;
+        return (j < FF ? A.gate : A.up) + ((size_t) sel[e] * FF + (j % FF)) * GU_ROW;
     };
     if (u < N2) {
-        q4_ld cur = load_q4k(q4row(u), lane);
-        for (; u < N2; u += nwg) {
-            q4_ld nxt;
-            if (u + nwg < N2) {
-                nxt = load_q4k(q4row(u + nwg), lane);
+        if constexpr (!GU5) {
+            q4_ld cur = load_q4k(gu_row(u), lane);
+            for (; u < N2; u += nwg) {
+                q4_ld nxt;
+                if (u + nwg < N2) {
+                    nxt = load_q4k(gu_row(u + nwg), lane);
+                }
+                const float a = wsum(dot_q4k(cur, xs, lane));
+                if (lane == 0) {
+                    P.egu[u - NSD] = a;
+                }
+                cur = nxt;
             }
-            const float a = wsum(dot_q4k(cur, xs, lane));
-            if (lane == 0) {
-                P.egu[u - NSD] = a;
+        } else {
+            q5_ld cur = load_q5k_row(gu_row(u), lane);
+            for (; u < N2; u += nwg) {
+                q5_ld nxt;
+                if (u + nwg < N2) {
+                    nxt = load_q5k_row(gu_row(u + nwg), lane);
+                }
+                const float a = wsum(dot_q5k_row(cur, xs, lane));
+                if (lane == 0) {
+                    P.egu[u - NSD] = a;
+                }
+                cur = nxt;
             }
-            cur = nxt;
         }
     }
     grid_sync();
 
-    // phase 3: expert swiglu (per block), expert down + weighted sum + shared expert + residual
+    // phase 3: expert swiglu (per block), expert down (q5_K or q6_K, prefetched across experts) + weighted sum + shared expert + residual
     {
         float gv[NU * FF / NT], uv[NU * FF / NT];
 #pragma unroll
@@ -520,11 +625,18 @@ __global__ void __launch_bounds__(NT, 1) p60_mega_moe_kernel(const moe_params P)
             x0 = A.x_in[r];
             sh = __ldcg(P.shout + r);
         }
+        const int e0 = eg, e1 = eg + 4;
         float a = 0.f;
-#pragma unroll
-        for (int h = 0; h < 2; h++) {
-            const int e = eg + 4 * h;
-            a += selw[e] * dot_q5k(A.down + ((size_t) sel[e] * D + r) * Q5K_ROW + sb * 176, q, act, e * FF + sb * 256 + 64 * q);
+        if constexpr (!DN6) {
+            const q5_ld L0 = load_q5k_blk(A.down + ((size_t) sel[e0] * D + r) * Q5K_ROW + sb * 176, q);
+            const q5_ld L1 = load_q5k_blk(A.down + ((size_t) sel[e1] * D + r) * Q5K_ROW + sb * 176, q);
+            a  = selw[e0] * dot_q5k_ld(L0, q, act, e0 * FF + sb * 256 + 64 * q);
+            a += selw[e1] * dot_q5k_ld(L1, q, act, e1 * FF + sb * 256 + 64 * q);
+        } else {
+            const q6_ld L0 = load_q6k_blk(A.down + ((size_t) sel[e0] * D + r) * Q6K_ROW + sb * 210, q);
+            const q6_ld L1 = load_q6k_blk(A.down + ((size_t) sel[e1] * D + r) * Q6K_ROW + sb * 210, q);
+            a  = selw[e0] * dot_q6k_ld(L0, q, act, e0 * FF + sb * 256 + 64 * q);
+            a += selw[e1] * dot_q6k_ld(L1, q, act, e1 * FF + sb * 256 + 64 * q);
         }
         a = wsum(a);
         if (lane == 0) {
@@ -532,7 +644,6 @@ __global__ void __launch_bounds__(NT, 1) p60_mega_moe_kernel(const moe_params P)
         }
     }
 }
-
 
 template <typename KP>
 void mega_launch(ggml_backend_cuda_context & ctx, void (*kernel)(const KP), KP & kp) {
@@ -563,5 +674,11 @@ void ggml_cuda_p60_mega_moe(ggml_backend_cuda_context & ctx, const ggml_cuda_p60
     kp.shgu   = kp.logits + 260;
     kp.egu    = kp.shgu + 2 * FF;
     kp.shout  = kp.egu + NU * 2 * FF;
-    mega_launch(ctx, p60_mega_moe_kernel, kp);
+    if (args.gate_type == GGML_TYPE_Q5_K) {
+        mega_launch(ctx, p60_mega_moe_kernel<true, true>, kp);
+    } else if (args.down_type == GGML_TYPE_Q6_K) {
+        mega_launch(ctx, p60_mega_moe_kernel<false, true>, kp);
+    } else {
+        mega_launch(ctx, p60_mega_moe_kernel<false, false>, kp);
+    }
 }

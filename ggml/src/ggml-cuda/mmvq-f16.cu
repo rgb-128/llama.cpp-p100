@@ -2152,8 +2152,8 @@ static bool mmvq_f16_gen_takes(const ggml_type t, const int64_t ncols) {
             return ncols >= 2;
         case GGML_TYPE_Q3_K:
             return ncols >= 3;
-        case GGML_TYPE_Q8_0: // its integer path is the faster one at 6..8
-            return ncols >= 3 && ncols <= 5;
+        case GGML_TYPE_Q8_0: // Pascal sm_60: fp16 path beats integer mmvq at ncols >= 3 (incl. 6..8 verify)
+            return ncols >= 3;
         case GGML_TYPE_Q4_0: // its integer path is the faster one at 4..8
             return ncols >= 2 && ncols <= 3;
         default:

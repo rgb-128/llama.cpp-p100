@@ -28,3 +28,18 @@ bool ggml_cuda_gemm_fold_take_partner_done();
 bool ggml_cuda_gemm_fold_glu_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, const ggml_tensor * mm);
 void ggml_cuda_gemm_fold_set_glu(const ggml_tensor * glu);
 bool ggml_cuda_gemm_fold_glu_pending();
+
+// Token-chunked 2-GPU prefill AllReduce overlap (GGML_CUDA_XCHG_CHUNKS) & weight dequant prefetch
+// (GGML_CUDA_FOLD_PREFETCH). Kept in gemm-fold.cu per-device static state to avoid touching common.cuh.
+struct ggml_cuda_gemm_fold_xchg {
+    static constexpr int MAX_CHUNKS = 8;
+    const void * data = nullptr;
+    int          n    = 0;
+    int64_t      rows = 0;
+    int64_t      col[MAX_CHUNKS + 1] = {};
+    cudaEvent_t  ev[MAX_CHUNKS]      = {};
+};
+
+void ggml_cuda_gemm_fold_set_xchg_want(int device, bool want);
+ggml_cuda_gemm_fold_xchg & ggml_cuda_gemm_fold_xchg_get(int device);
+void ggml_cuda_gemm_fold_prefetch(ggml_backend_cuda_context & ctx);

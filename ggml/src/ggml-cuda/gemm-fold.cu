@@ -36,6 +36,8 @@
 #endif
 
 #include <algorithm>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -678,6 +680,122 @@ bool ggml_cuda_gemm_fold_wants_f32(ggml_backend_cuda_context & ctx, const ggml_t
     return ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) && src0->ne[1] < ggml_cuda_gemm_fold_min_rows();
 }
 
+// Per-device token-chunked exchange state (GGML_CUDA_XCHG_CHUNKS) kept outside common.cuh.
+static bool                     gemm_fold_xchg_want[GGML_CUDA_MAX_DEVICES] = {};
+static ggml_cuda_gemm_fold_xchg gemm_fold_xchg_st  [GGML_CUDA_MAX_DEVICES] = {};
+
+void ggml_cuda_gemm_fold_set_xchg_want(int device, bool want) {
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        gemm_fold_xchg_want[device] = want;
+    }
+}
+
+ggml_cuda_gemm_fold_xchg & ggml_cuda_gemm_fold_xchg_get(int device) {
+    return gemm_fold_xchg_st[device];
+}
+
+// Weight prefetch (see gemm-fold.cuh): per device, which fold weights followed each exchanged matmul
+// (learned on the first pass), and a buffer the exchange wait dequantizes them into.
+struct gemm_fold_prefetch_state {
+    static constexpr int NMAX = 6;
+    const void * trigger  = nullptr;     // src0 of the matmul whose exchange is pending
+    const void * learning = nullptr;     // trigger whose followers are being recorded
+    std::unordered_map<const void *, std::vector<const ggml_tensor *>> next;
+    half *       buf      = nullptr;
+    size_t       cap      = 0;           // halfs
+    bool         broken   = false;
+    const void * held[NMAX] = {};
+    size_t       off[NMAX]  = {};
+};
+static gemm_fold_prefetch_state gemm_fold_pf[GGML_CUDA_MAX_DEVICES];
+
+static bool gemm_fold_prefetch_on() {
+    static const bool on = ggml_cuda_gemm_fold_env("GGML_CUDA_FOLD_PREFETCH", 1) != 0;
+    return on;
+}
+
+static int gemm_fold_prefetch_max() {
+    static const int v = std::max(1, std::min(gemm_fold_prefetch_state::NMAX,
+        ggml_cuda_gemm_fold_env("GGML_CUDA_FOLD_PREFETCH_N", gemm_fold_prefetch_state::NMAX)));
+    return v;
+}
+
+void ggml_cuda_gemm_fold_prefetch(ggml_backend_cuda_context & ctx) {
+    auto & st = gemm_fold_pf[ctx.device];
+    for (auto & h : st.held) {
+        h = nullptr;
+    }
+    if (!gemm_fold_prefetch_on() || st.broken || st.trigger == nullptr) {
+        return;
+    }
+    auto it = st.next.find(st.trigger);
+    if (it == st.next.end() || it->second.empty()) {
+        return;
+    }
+    const auto & w = it->second;
+    size_t need = 0;
+    for (const ggml_tensor * t : w) {
+        need += (size_t) ggml_nelements(t);
+    }
+    if (need > st.cap) {
+        if (st.buf != nullptr) {
+            CUDA_CHECK(cudaFree(st.buf));
+            st.buf = nullptr;
+            st.cap = 0;
+        }
+        size_t free_b = 0, total_b = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+        if (free_b < need*sizeof(half) + ((size_t) 1 << 30) || cudaMalloc(&st.buf, need*sizeof(half)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            st.buf = nullptr;
+            st.broken = true;
+            return;
+        }
+        st.cap = need;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < w.size(); i++) {
+        const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(w[i]->type);
+        to_fp16(w[i]->data, st.buf + o, ggml_nelements(w[i]), ctx.stream());
+        st.held[i] = w[i]->data;
+        st.off[i]  = o;
+        o += (size_t) ggml_nelements(w[i]);
+    }
+}
+
+static const half * gemm_fold_prefetched(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
+    auto & st = gemm_fold_pf[ctx.device];
+    for (int i = 0; i < gemm_fold_prefetch_state::NMAX; i++) {
+        if (st.held[i] != nullptr && st.held[i] == w->data) {
+            st.held[i] = nullptr;
+            return st.buf + st.off[i];
+        }
+    }
+    return nullptr;
+}
+
+static void gemm_fold_learn(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * w2) {
+    auto & st = gemm_fold_pf[ctx.device];
+    if (st.learning != nullptr) {
+        auto & v = st.next[st.learning];
+        for (const ggml_tensor * t : {w, w2}) {
+            if (t != nullptr && (int) v.size() < gemm_fold_prefetch_max() && ggml_get_to_fp16_cuda(t->type) != nullptr &&
+                    t->type != GGML_TYPE_F16) {
+                v.push_back(t);
+            }
+        }
+    }
+}
+
+static void gemm_fold_trigger(ggml_backend_cuda_context & ctx, const void * w) {
+    auto & st = gemm_fold_pf[ctx.device];
+    st.trigger  = w;
+    st.learning = st.next.count(w) ? nullptr : w;
+    if (st.learning != nullptr) {
+        st.next[w].clear();
+    }
+}
+
 // Pairing (see gemm-fold.cuh): the graph loop names the next node; fold_try runs it too when it is a
 // fold matmul on the same activations.
 static thread_local ggml_tensor * gemm_fold_partner      = nullptr;
@@ -754,7 +872,10 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     const half * W16 = (const half *) src0->data;
     ggml_cuda_pool_alloc<half> w_alloc(ctx.pool());
-    if (to_fp16) {
+    const half * w_pf = to_fp16 ? gemm_fold_prefetched(ctx, src0) : nullptr;
+    if (w_pf != nullptr) {
+        W16 = w_pf;
+    } else if (to_fp16) {
         w_alloc.alloc(ggml_nelements(src0));
         to_fp16(src0->data, w_alloc.get(), ggml_nelements(src0), stream);
         W16 = w_alloc.get();
@@ -827,12 +948,14 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
     // GGML_CUDA_GEMM_FOLD_U2=0 falls back to gemm_fold_kernel (bit-identical, slower)
     static const bool u2_env = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_U2", 1) != 0;
     const bool u2 = u2_env && o16 && K % 64 == 0 && ggml_cuda_gemm_fold_k2() == 128;
+    const bool xchg_want = gemm_fold_xchg_want[ctx.device];
 
     // small batches: a 32/64-column tile, outputs identical to the 128-column kernels
     // (GGML_CUDA_GEMM_FOLD_NARROW=0: always 128 columns)
     static const int narrow = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_NARROW", 64);
     if (u2 && N <= narrow) {
         gemm_fold_partner = nullptr;
+        gemm_fold_learn(ctx, src0, nullptr);
         if (N <= 32) {
             gemm_fold_kernel_narrow<32><<<dim3(grid.x, (N + 31)/32), 256, 0, stream>>>(W16, X16, cs, Y, M, N, K, sy);
         } else {
@@ -843,6 +966,7 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 
     // gate/up style pair: one prescale (above) and one launch over both weights' rows
+    // Supports mixed quant pairs (e.g. IQ4_XS gate + Q5_K up in UD-Q4_K_XL) since both dequantize to FP16.
     ggml_tensor * pt = gemm_fold_partner;
     gemm_fold_partner = nullptr;
     // pairing holds both f16 weights at once (+ one weight of pool); only with room to spare
@@ -852,11 +976,13 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         pair_room[ctx.device] = free_b > ((size_t) 3 << 29) ? 1 : -1;
     }
-    if (pt != nullptr && pair_room[ctx.device] < 0) {
+    if (pt != nullptr && (pair_room[ctx.device] < 0 || gemm_fold_pf[ctx.device].broken)) {
         pt = nullptr;
     }
-    if (pt != nullptr && u2 && M % BM == 0 && pt->op == GGML_OP_MUL_MAT && pt->src[1] == src1 &&
-            pt->type == GGML_TYPE_F32 && pt->src[0]->type == src0->type && pt->src[0]->ne[0] == K &&
+    if (pt != nullptr && u2 && !xchg_want && M % BM == 0 && pt->op == GGML_OP_MUL_MAT && pt->src[1] == src1 &&
+            pt->type == GGML_TYPE_F32 &&
+            (pt->src[0]->type == GGML_TYPE_F16 || ggml_get_to_fp16_cuda(pt->src[0]->type) != nullptr) &&
+            pt->src[0]->ne[0] == K &&
             pt->src[0]->ne[1] >= ggml_cuda_gemm_fold_min_rows() && pt->src[0]->ne[1] % 4 == 0 &&
             pt->src[0]->ne[1] + M <= INT_MAX && pt->ne[1] == N && pt->op_params[0] == dst->op_params[0] &&
             ggml_cuda_gemm_fold_eligible(ctx, pt->src[0], src1, pt) && ggml_is_contiguous(pt->src[0]) &&
@@ -864,9 +990,14 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const int64_t M2 = pt->src[0]->ne[1];
         const half * W2 = (const half *) pt->src[0]->data;
         ggml_cuda_pool_alloc<half> w2_alloc(ctx.pool());
-        if (to_fp16) {
+        gemm_fold_learn(ctx, src0, pt->src[0]);
+        const to_fp16_cuda_t to_fp16_2 = pt->src[0]->type == GGML_TYPE_F16 ? nullptr : ggml_get_to_fp16_cuda(pt->src[0]->type);
+        const half * w2_pf = to_fp16_2 ? gemm_fold_prefetched(ctx, pt->src[0]) : nullptr;
+        if (w2_pf != nullptr) {
+            W2 = w2_pf;
+        } else if (to_fp16_2) {
             w2_alloc.alloc(ggml_nelements(pt->src[0]));
-            to_fp16(pt->src[0]->data, w2_alloc.get(), ggml_nelements(pt->src[0]), stream);
+            to_fp16_2(pt->src[0]->data, w2_alloc.get(), ggml_nelements(pt->src[0]), stream);
             W2 = w2_alloc.get();
         }
         const dim3 gp((M + M2 + BM - 1)/BM, (N + BN - 1)/BN);
@@ -874,6 +1005,48 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
             W2, (float *) pt->data, (int) M, (int64_t) (pt->nb[1]/sizeof(float)));
         CUDA_CHECK(cudaGetLastError());
         gemm_fold_partner_done = true;
+        return true;
+    }
+    gemm_fold_learn(ctx, src0, nullptr);
+
+    // Token-chunked exchange source (GGML_CUDA_XCHG_CHUNKS, default 4): record an event after each
+    // token slice so ggml_cuda_allreduce_chunked overlaps FP16 narrowing + P2P copy with the next slice.
+    static const int xchg_chunks = std::max(1, std::min(ggml_cuda_gemm_fold_xchg::MAX_CHUNKS,
+        ggml_cuda_gemm_fold_env("GGML_CUDA_XCHG_CHUNKS", 4)));
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capturing));
+    if (xchg_want && xchg_chunks > 1 && N >= 512 && o16 && ggml_cuda_gemm_fold_k2() == 128 &&
+            capturing == cudaStreamCaptureStatusNone && ggml_is_contiguous(dst)) {
+        static const bool xchg_prio = ggml_cuda_gemm_fold_env("GGML_CUDA_XCHG_PRIO", 1) != 0;
+        if (xchg_prio && ctx.copy_stream == nullptr) {
+            int lo = 0, hi = 0;
+            CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+            CUDA_CHECK(cudaStreamCreateWithPriority(&ctx.copy_stream, cudaStreamNonBlocking, hi));
+        }
+        gemm_fold_trigger(ctx, src0->data);
+        const int64_t nb  = (N + BN - 1)/BN;
+        const int     nch = (int) std::min<int64_t>(xchg_chunks, nb);
+        auto & xc = gemm_fold_xchg_st[ctx.device];
+        xc.n    = nch;
+        xc.rows = M;
+        for (int c = 0; c <= nch; c++) {
+            xc.col[c] = std::min<int64_t>(N, (nb*c/nch)*BN);
+        }
+        for (int c = 0; c < nch; c++) {
+            if (xc.ev[c] == nullptr) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&xc.ev[c], cudaEventDisableTiming));
+            }
+            const int64_t n0 = xc.col[c], nc = xc.col[c + 1] - n0;
+            const dim3 gc((M + BM - 1)/BM, (nc + BN - 1)/BN);
+            if (u2) {
+                gemm_fold_launch_u2(false, gc, stream, W16, X16 + n0*K, cs + n0, Y + n0*sy, (int) M, (int) nc, (int) K, sy, nullptr, nullptr, 0, 0);
+            } else {
+                gemm_fold_kernel<128, true><<<gc, 256, 0, stream>>>(W16, X16 + n0*K, cs + n0, Y + n0*sy, M, (int) nc, K, sy, nullptr);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(xc.ev[c], stream));
+        }
+        xc.data = dst->data;
         return true;
     }
 
