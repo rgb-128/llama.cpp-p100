@@ -9,8 +9,10 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mmvq-gp100.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "p60-mega-match.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -1997,6 +1999,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    // Persistent cooperative layer halves for Qwen3.5/3.6 MoE on sm_60 (p60-mega.cu / p60-mega-t.cu / p60-fa.cu)
+    if (node->op == GGML_OP_RMS_NORM) {
+        static const bool p60_mega_enabled = getenv("GGML_CUDA_P60_MEGA") == nullptr || atoi(getenv("GGML_CUDA_P60_MEGA")) != 0;
+        if (p60_mega_enabled && ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_PASCAL) {
+            static const bool p60_attn_enabled = getenv("GGML_CUDA_P60_ATTN") == nullptr || atoi(getenv("GGML_CUDA_P60_ATTN")) != 0;
+            int n = p60_try_mega_gdn(cuda_ctx, cgraph, i);
+            if (n == 0) {
+                n = p60_try_mega_moe(cuda_ctx, cgraph, i);
+            }
+            if (n == 0 && p60_attn_enabled) {
+                n = p60_try_mega_attn(cuda_ctx, cgraph, i);
+            }
+            if (n > 0) {
+                return n;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
@@ -2025,6 +2045,40 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
+            }
+        }
+    }
+
+    // SIGMOID -> (views) -> GATED_DELTA_NET: fold beta = sigmoid(x) into the GDN prologue.
+    // Only fuses when GDN runs the sequential kernel (decode/verify, KDA, or S_v != 128) so
+    // long-context chunked prefill (gdn-chunked.cu) is never bypassed.
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+        static const bool disable_gdn_beta = [] {
+            const char * s = getenv("GGML_CUDA_DISABLE_FUSE_GDN_BETA");
+            return s != nullptr && std::atoi(s) != 0;
+        }();
+        if (!disable_gdn_beta && node->type == GGML_TYPE_F32 && node->src[0] != nullptr &&
+            node->src[0]->type == GGML_TYPE_F32 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
+            ggml_are_same_shape(node, node->src[0]) && ggml_are_same_stride(node, node->src[0])) {
+            int j = i + 1;
+            while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                ++j;
+            }
+            ggml_tensor * gdn = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+            if (gdn != nullptr && gdn->op == GGML_OP_GATED_DELTA_NET && gdn->src[4] == node &&
+                (gdn->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                const int64_t gdn_sv   = gdn->src[2]->ne[0];
+                const int64_t gdn_ntok = gdn->src[2]->ne[2];
+                const bool    gdn_kda  = gdn->src[3]->ne[0] == gdn_sv;
+                const bool    use_chunked_prefill = !gdn_kda && gdn_sv == 128 && gdn->src[6] == nullptr && gdn_ntok >= 64;
+                if (!use_chunked_prefill) {
+                    ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
+                    const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, j, fused_state_cpy);
+                    ggml_cuda_op_gated_delta_net_fused(*cuda_ctx, gdn,
+                            cache_skip > 0 ? &fused_state_cpy : nullptr, /*fuse_beta_sigmoid =*/ true);
+                    return (j - i) + cache_skip;
+                }
             }
         }
     }
@@ -2550,16 +2604,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
-                fused_mul_mat_vec = true;
-                fused_node_count  = 3;
-                break;
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up) ||
+                        (up->op == GGML_OP_MUL_MAT && ggml_cuda_gp100_mmvq_supported(cc, src0, src1, ids, glu, &fusion_data))) {
+                    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
             }
 
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
@@ -2790,7 +2848,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        bool mm_reads = false;
+        for (int j = i + 2; j < std::min(cgraph->n_nodes, i + 16) && !mm_reads; ++j) {
+            mm_reads = cgraph->nodes[j]->op == GGML_OP_MUL_MAT && cgraph->nodes[j]->src[1] == cgraph->nodes[i + 1];
+        }
+        if (!ggml_cuda_gp100_rms_norm_mul(*cuda_ctx, node, cgraph->nodes[i + 1], mm_reads)) {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        }
         return 1;
     }
 
