@@ -2683,6 +2683,214 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+// O(1) 4-way 3-gram hash-table suffix drafter (lossless zero-GPU-cost front-end for MTP/draft).
+// Proposes longest exact continuation from prompt + confirmed output when match_len >= min_match.
+// Tracks confirmed tokens incrementally via begin()/process()/accept()/draft() without copying prompt.
+struct common_speculative_impl_suffix : public common_speculative_impl {
+    struct suffix_table {
+        static constexpr int WAYS = 4;
+        struct slot {
+            uint64_t key = 0;
+            uint32_t pos[WAYS] = {};
+            int      n = 0;
+        };
+
+        int min_match = 4;
+        int max_match = 64;
+        size_t mask = 0;
+        std::vector<slot> table;
+        std::vector<int32_t> hist;
+        std::vector<std::pair<llama_pos, int32_t>> pending;
+
+        explicit suffix_table(int min_m = 4, int max_m = 64, size_t cap_tokens = 32768)
+            : min_match(std::max(3, min_m)), max_match(std::max(min_m, max_m)) {
+            size_t cap = 1;
+            while (cap < cap_tokens * 2) {
+                cap <<= 1;
+            }
+            table.assign(cap, slot{});
+            mask = cap - 1;
+            hist.reserve(cap_tokens);
+        }
+
+        void reset() {
+            hist.clear();
+            pending.clear();
+            std::fill(table.begin(), table.end(), slot{});
+        }
+
+        static uint64_t mix64(uint64_t x) {
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdull;
+            x ^= x >> 33;
+            x *= 0xc4ceb9fe1a85ec53ull;
+            return x ^ (x >> 33);
+        }
+
+        uint64_t key_at(size_t end) const {
+            const uint64_t a = (uint32_t) hist[end - 2];
+            const uint64_t b = (uint32_t) hist[end - 1];
+            const uint64_t c = (uint32_t) hist[end];
+            return mix64(a * 0x9E3779B97F4A7C15ull ^ mix64(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
+        }
+
+        slot * find_slot(uint64_t key, bool insert) {
+            for (size_t i = key & mask, probes = 0; probes <= mask; i = (i + 1) & mask, ++probes) {
+                slot & s = table[i];
+                if (s.key == key) {
+                    return &s;
+                }
+                if (s.key == 0) {
+                    if (!insert) {
+                        return nullptr;
+                    }
+                    s.key = key;
+                    return &s;
+                }
+            }
+            return nullptr;
+        }
+
+        void append_one(int32_t tok) {
+            hist.push_back(tok);
+            const size_t end = hist.size() - 1;
+            if (end < 2) {
+                return;
+            }
+            slot * s = find_slot(key_at(end), true);
+            if (!s) {
+                return;
+            }
+            for (int w = WAYS - 1; w > 0; --w) {
+                s->pos[w] = s->pos[w - 1];
+            }
+            s->pos[0] = (uint32_t) end;
+            if (s->n < WAYS) {
+                ++s->n;
+            }
+        }
+
+        int propose(int max_k, llama_tokens & out) const {
+            const size_t n = hist.size();
+            if (n < 4 || max_k <= 0) {
+                return 0;
+            }
+            const size_t cur = n - 1;
+            const uint64_t key = key_at(cur);
+            const slot * s = nullptr;
+            for (size_t i = key & mask, probes = 0; probes <= mask; i = (i + 1) & mask, ++probes) {
+                if (table[i].key == key) {
+                    s = &table[i];
+                    break;
+                }
+                if (table[i].key == 0) {
+                    break;
+                }
+            }
+            if (!s) {
+                return 0;
+            }
+            size_t best_end = 0;
+            int best_len = 0;
+            for (int w = 0; w < s->n; ++w) {
+                const size_t p = s->pos[w];
+                if (p >= cur) {
+                    continue;
+                }
+                int len = 0;
+                while (len < max_match && len <= (int) p && hist[p - len] == hist[cur - len]) {
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_end = p;
+                }
+            }
+            if (best_len < min_match) {
+                return 0;
+            }
+            out.clear();
+            for (size_t q = best_end + 1; q <= cur && (int) out.size() < max_k; ++q) {
+                out.push_back(hist[q]);
+            }
+            return (int) out.size();
+        }
+    };
+
+    std::vector<suffix_table> seqs;
+    int min_propose = 2;
+
+    common_speculative_impl_suffix(uint32_t n_seq, int32_t n_max_draft, int min_match)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, n_max_draft) {
+        seqs.reserve(n_seq);
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            seqs.emplace_back(min_match, 64, 32768);
+        }
+        SPC_INF("enabling O(1) lossless suffix front-end (min_match=%d, n_max=%d)\n", min_match, n_max_draft);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) seqs.size()) {
+            return;
+        }
+        auto & st = seqs[seq_id];
+        st.reset();
+        for (llama_token tok : prompt) {
+            st.append_one(tok);
+        }
+    }
+
+    bool process(const common_batch & batch_in) override {
+        for (auto & st : seqs) {
+            st.pending.clear();
+        }
+        for (const auto & t : batch_in.tokens) {
+            if (t.id == LLAMA_TOKEN_NULL || t.seq_id < 0 || t.seq_id >= (llama_seq_id) seqs.size()) {
+                continue;
+            }
+            seqs[t.seq_id].pending.emplace_back(t.pos[0], t.id);
+        }
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            auto & st = seqs[seq_id];
+            if ((size_t) dp.pos0 == st.hist.size()) {
+                st.append_one(dp.id_last);
+            } else if ((size_t) dp.pos0 < st.hist.size()) {
+                // slot rewound/reused without begin()
+                continue;
+            }
+            const int lim = dp.n_max > 0 ? std::min<int>(dp.n_max, n_max) : n_max;
+            llama_tokens cand;
+            if (st.propose(lim, cand) >= min_propose) {
+                *dp.result = std::move(cand);
+                dp.result_q = nullptr;
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) seqs.size()) {
+            return;
+        }
+        auto & st = seqs[seq_id];
+        const size_t n_commit = std::min<size_t>((size_t) n_accepted + 1, st.pending.size());
+        for (size_t i = 0; i < n_commit; ++i) {
+            const llama_pos p = st.pending[i].first;
+            if ((size_t) p == st.hist.size()) {
+                st.append_one(st.pending[i].second);
+            }
+        }
+        st.pending.clear();
+    }
+};
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
@@ -3614,6 +3822,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
+                // Optional O(1) lossless suffix front-end before MTP (LLAMA_SPEC_SUFFIX=1; opt-in for code/edit workloads).
+                const char * suf_env = getenv("LLAMA_SPEC_SUFFIX");
+                const bool suf_on = suf_env && atoi(suf_env) != 0;
+                if (suf_on && impls.empty()) {
+                    const char * min_env = getenv("LLAMA_SPEC_SUFFIX_MIN");
+                    const int min_match = min_env ? std::max(3, atoi(min_env)) : 6;
+                    impls.push_back(std::make_unique<common_speculative_impl_suffix>(n_seq, config.params.draft.n_max, min_match));
+                }
                 impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
                 break;
             }
@@ -3770,7 +3986,8 @@ void common_speculative_free(common_speculative * spec) {
 
 bool common_speculative_draft_reads_prompt(const common_speculative * spec) {
     for (const auto & impl : spec->impls) {
-        if (impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+        if (impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
+                dynamic_cast<const common_speculative_impl_suffix *>(impl.get()) == nullptr) {
             return true;
         }
     }

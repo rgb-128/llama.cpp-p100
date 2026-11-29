@@ -19,6 +19,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
@@ -403,6 +408,9 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
+    ggml_backend_buffer_ptr ids_buf;
+    int32_t * ids_pinned     = nullptr;
+    size_t    ids_pinned_cap = 0;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
@@ -608,7 +616,12 @@ struct llama_moe_cache::impl {
         ctx_host  = init_ctx(n_tensors_host);
         ctx_views = init_ctx(2);
 
-        ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft_host = !no_alloc && !devices.empty()
+            ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend))
+            : nullptr;
+        if (buft_host == nullptr) {
+            buft_host = ggml_backend_cpu_buffer_type();
+        }
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -708,6 +721,12 @@ struct llama_moe_cache::impl {
         }
 
         if (!no_alloc) {
+            constexpr size_t ids_bytes = 65536; // 16384 int32_t elements (>= max_batch * 512)
+            ids_buf.reset(ggml_backend_buft_alloc_buffer(buft_host, ids_bytes));
+            if (ids_buf) {
+                ids_pinned     = static_cast<int32_t *>(ggml_backend_buffer_get_base(ids_buf.get()));
+                ids_pinned_cap = ids_bytes / sizeof(int32_t);
+            }
             register_host_experts();
         }
     }
@@ -726,15 +745,44 @@ struct llama_moe_cache::impl {
         struct raw_interval {
             uintptr_t beg;
             uintptr_t end;
+            uintptr_t raw_addr;
+            size_t    raw_size;
+            int       numa_node;
+            bool      already_pinned;
             bool (*reg_fn)(void *, size_t);
             void (*unreg_fn)(void *);
         };
+
+        std::vector<int> dev_numa(devices.size(), -1);
+#if defined(__linux__)
+        for (size_t id = 0; id < devices.size(); ++id) {
+            ggml_backend_dev_props props = {};
+            ggml_backend_dev_get_props(ggml_backend_get_device(devices[id].backend), &props);
+            if (props.device_id != nullptr && props.device_id[0] != '\0') {
+                std::string bus(props.device_id);
+                const size_t vpos = bus.find("-v");
+                if (vpos != std::string::npos) {
+                    bus.resize(vpos);
+                }
+                std::string path = "/sys/bus/pci/devices/" + bus + "/numa_node";
+                if (FILE * f = fopen(path.c_str(), "r")) {
+                    int node = -1;
+                    if (fscanf(f, "%d", &node) == 1 && node >= 0 && node < 64) {
+                        dev_numa[id] = node;
+                    }
+                    fclose(f);
+                }
+            }
+        }
+#endif
+
         std::vector<raw_interval> raw;
         for (const layer & l : layers) {
             if (l.ig < 0) {
                 continue;
             }
-            const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[groups[l.ig].id].backend));
+            const int32_t dev_id = groups[l.ig].id;
+            const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[dev_id].backend));
             const auto register_buffer = reg ? (bool (*)(void *, size_t))
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer") : nullptr;
             const auto unregister_buffer = reg ? (void (*)(void *))
@@ -750,9 +798,12 @@ struct llama_moe_cache::impl {
                 if (size == 0) {
                     continue;
                 }
-                const uintptr_t beg = (uintptr_t) t->data & ~page_mask;
-                const uintptr_t end = ((uintptr_t) t->data + size + page_mask) & ~page_mask;
-                raw.push_back({ beg, end, register_buffer, unregister_buffer });
+                const uintptr_t addr = (uintptr_t) t->data;
+                const uintptr_t beg = addr & ~page_mask;
+                const uintptr_t end = (addr + size + page_mask) & ~page_mask;
+                const char * bname = t->buffer ? ggml_backend_buffer_name(t->buffer) : "";
+                const bool already_pinned = (bname != nullptr && std::strstr(bname, "_Host") != nullptr);
+                raw.push_back({ beg, end, addr, size, dev_numa[dev_id], already_pinned, register_buffer, unregister_buffer });
             }
         }
         if (raw.empty()) {
@@ -766,25 +817,118 @@ struct llama_moe_cache::impl {
             return a.beg != b.beg ? a.beg < b.beg : a.end < b.end;
         });
 
-        std::vector<host_buffer> merged;
-        merged.reserve(raw.size());
-        size_t total_bytes = 0;
+        // Coalesce adjacent/overlapping page-aligned extents within the same (reg_fn, numa_node)
+        // WITHOUT ever splitting a single tensor, so neither mbind() nor cudaHostRegister() creates
+        // a VMA/registration seam inside any expert transfer.
+        struct pin_chunk {
+            uintptr_t beg;
+            uintptr_t end;
+            int       numa_node;
+            bool      already_pinned;
+            bool (*reg_fn)(void *, size_t);
+            void (*unreg_fn)(void *);
+        };
+        std::vector<pin_chunk> chunks;
+        chunks.reserve(raw.size());
+        size_t total_pin_bytes = 0;
         for (const raw_interval & iv : raw) {
-            if (!merged.empty() && merged.back().register_buffer == iv.reg_fn) {
-                const uintptr_t prev_beg = (uintptr_t) merged.back().data;
-                const uintptr_t prev_end = prev_beg + merged.back().size;
-                if (iv.beg <= prev_end) {
-                    if (iv.end > prev_end) {
-                        total_bytes += (size_t) (iv.end - prev_end);
-                        merged.back().size = (size_t) (iv.end - prev_beg);
+            uintptr_t beg = iv.beg;
+            const uintptr_t end = iv.end;
+            if (!chunks.empty() && chunks.back().reg_fn == iv.reg_fn && chunks.back().already_pinned == iv.already_pinned) {
+                pin_chunk & prev = chunks.back();
+                if (beg <= prev.end) {
+                    if (prev.numa_node == iv.numa_node) {
+                        if (end > prev.end) {
+                            if (!iv.already_pinned) {
+                                total_pin_bytes += (size_t) (end - prev.end);
+                            }
+                            prev.end = end;
+                        }
+                        continue;
                     }
-                    continue;
+                    // Different NUMA node: trim shared 4 KiB boundary page so ranges stay disjoint.
+                    beg = prev.end;
+                    if (beg >= end) {
+                        continue;
+                    }
                 }
             }
-            const size_t sz = (size_t) (iv.end - iv.beg);
-            merged.push_back(host_buffer { (void *) iv.beg, sz, iv.reg_fn, iv.unreg_fn });
-            total_bytes += sz;
+            chunks.push_back(pin_chunk { beg, end, iv.numa_node, iv.already_pinned, iv.reg_fn, iv.unreg_fn });
+            if (!iv.already_pinned) {
+                total_pin_bytes += (size_t) (end - beg);
+            }
         }
+
+#if defined(__linux__)
+        // Multi-socket GPU-local NUMA placement: bind/migrate each coalesced chunk to the exact
+        // NUMA socket attached to the GPU caching those layers BEFORE cudaHostRegister(), so
+        // every pinned range lives in one uniform local-NUMA VMA with zero cross-socket PCIe DMA.
+        const char * env_numa = getenv("LLAMA_MOE_NUMA_LOCAL");
+        if (!env_numa || atoi(env_numa) != 0) {
+            std::map<int, size_t> node_bytes;
+            for (const pin_chunk & ch : chunks) {
+                if (ch.numa_node >= 0) {
+                    node_bytes[ch.numa_node] += (size_t) (ch.end - ch.beg);
+                }
+            }
+            if (node_bytes.size() >= 2) {
+                bool fits = true;
+                for (const auto & kv : node_bytes) {
+                    char path[96];
+                    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", kv.first);
+                    size_t node_total = 0;
+                    if (FILE * f = fopen(path, "r")) {
+                        char line[256];
+                        while (fgets(line, sizeof(line), f)) {
+                            const char * p = strstr(line, "MemTotal:");
+                            if (p) {
+                                node_total = (size_t) strtoull(p + 9, nullptr, 10) * 1024ULL;
+                                break;
+                            }
+                        }
+                        fclose(f);
+                    }
+                    if (node_total > 0 && kv.second > (node_total / 4) * 3) {
+                        fits = false;
+                        break;
+                    }
+                }
+                if (fits) {
+                    size_t bound_ranges = 0, failed_ranges = 0, bound_bytes = 0;
+                    for (const pin_chunk & ch : chunks) {
+                        if (ch.numa_node < 0 || ch.end <= ch.beg) {
+                            continue;
+                        }
+                        unsigned long mask = 1UL << ch.numa_node;
+                        const size_t len = (size_t) (ch.end - ch.beg);
+                        // MPOL_BIND = 2, MPOL_MF_MOVE = 2
+                        if (syscall(SYS_mbind, (void *) ch.beg, len, 2, &mask, 64UL, 2) == 0) {
+                            bound_ranges++;
+                            bound_bytes += len;
+                        } else {
+                            failed_ranges++;
+                        }
+                    }
+                    if (bound_ranges > 0 || failed_ranges > 0) {
+                        LLAMA_LOG_INFO("llama_moe_cache: GPU-local NUMA bind across %zu nodes: %zu ranges bound (%.2f GiB), %zu skipped/failed (LLAMA_MOE_NUMA_LOCAL=0 to disable)\n",
+                            node_bytes.size(), bound_ranges, bound_bytes/1024.0/1024.0/1024.0, failed_ranges);
+                    }
+                }
+            }
+        }
+#endif
+
+        std::vector<host_buffer> merged;
+        merged.reserve(chunks.size());
+        for (const pin_chunk & ch : chunks) {
+            if (!ch.already_pinned) {
+                merged.push_back(host_buffer { (void *) ch.beg, (size_t) (ch.end - ch.beg), ch.reg_fn, ch.unreg_fn });
+            }
+        }
+        if (merged.empty()) {
+            return;
+        }
+        const size_t total_bytes = total_pin_bytes;
 
 #if defined(__linux__)
         // Guard low-RAM systems against pinning so much host memory that the OS runs out of page cache.
@@ -813,7 +957,7 @@ struct llama_moe_cache::impl {
 #endif
 
         // Allocate bookkeeping before pinning so constructor allocation failures cannot leak registrations.
-        registered_host_buffers.reserve(merged.size());
+        registered_host_buffers.reserve(registered_host_buffers.size() + merged.size());
         size_t pinned_bytes = 0;
         size_t failed = 0;
         for (const host_buffer & buffer : merged) {
@@ -825,7 +969,7 @@ struct llama_moe_cache::impl {
             }
         }
         LLAMA_LOG_INFO("llama_moe_cache: host experts: %zu coalesced ranges registered, %.2f GiB pinned, %zu ranges failed\n",
-            registered_host_buffers.size(), pinned_bytes/1024.0/1024.0/1024.0, failed);
+            merged.size() - failed, pinned_bytes/1024.0/1024.0/1024.0, failed);
     }
 
     // the device that caches layer il
@@ -865,10 +1009,10 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void write_trace(int32_t il, int32_t n_used) {
-        const int32_t rec[3] = { il, n_used, (int32_t) ids.size() };
+    void write_trace(int32_t il, int32_t n_used, const int32_t * ids_ptr, size_t n_ids) {
+        const int32_t rec[3] = { il, n_used, (int32_t) n_ids };
         fwrite(rec, sizeof(int32_t), 3, trace);
-        fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
+        fwrite(ids_ptr, sizeof(int32_t), n_ids, trace);
     }
 
     ~impl() {
@@ -997,13 +1141,20 @@ struct llama_moe_cache::impl {
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
 
         const int64_t t_wait = stats_interval > 0 ? ggml_time_us() : 0;
-        ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        const size_t n_sel = ggml_nelements(sel);
+        int32_t * ids_ptr = nullptr;
+        if (ids_pinned != nullptr && n_sel <= ids_pinned_cap) {
+            ids_ptr = ids_pinned;
+        } else {
+            ids.resize(n_sel);
+            ids_ptr = ids.data();
+        }
+        ggml_backend_tensor_get_async(backend, sel, ids_ptr, 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
         const int64_t t_plan = stats_interval > 0 ? ggml_time_us() : 0;
 
         if (trace != nullptr) {
-            write_trace(il, n_used);
+            write_trace(il, n_used, ids_ptr, n_sel);
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
@@ -1014,7 +1165,7 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids_ptr, n_sel, sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -1067,7 +1218,7 @@ struct llama_moe_cache::impl {
             }
         }
 
-        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+        stats & st = n_sel <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();

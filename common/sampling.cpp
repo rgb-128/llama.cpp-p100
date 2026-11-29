@@ -540,23 +540,41 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
-    // The top-k prefilter is exact when every sampler ahead of top_k is a no-op for these
-    // params (anything after it only ever sees the k survivors either way). Logit biases,
-    // including the vocab's suppress tokens, run first and could move a token into the top k.
+    // The top-k prefilter is exact when every sampler ahead of top_k is either a no-op or only
+    // ever lowers logits on a bounded set of tokens. Penalties qualify whenever repeat >= 1.0 and
+    // freq/present >= 0 (monotone non-increasing on at most penalty_last_n distinct tokens), so
+    // keeping top_k + penalty_last_n candidates preserves the exact post-penalty top-k.
     static const bool prefilter_enabled = [] {
         const char * e = getenv("LLAMA_SAMPLER_PREFILTER");
         return e == nullptr || atoi(e) != 0;
     }();
     if (prefilter_enabled && params.mirostat == 0 && params.top_k > 0 && params.top_k <= 128 && !has_logit_bias) {
+        const bool penalties_off =
+            params.penalty_last_n == 0 ||
+            (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f);
+        const bool penalties_monotone = !penalties_off &&
+            params.penalty_last_n > 0 && params.penalty_repeat >= 1.0f &&
+            params.penalty_freq >= 0.0f && params.penalty_present >= 0.0f;
+        int margin = 0;
         for (const auto & cnstr : params.samplers) {
             if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
-                result->prefilter_k = params.top_k;
+                const int nkeep = params.top_k + margin;
+                if (nkeep > 0 && nkeep <= 512) {
+                    result->prefilter_k = nkeep;
+                }
+                break;
+            }
+            if (cnstr == COMMON_SAMPLER_TYPE_PENALTIES) {
+                if (penalties_off) {
+                    continue;
+                }
+                if (penalties_monotone) {
+                    margin = std::max(margin, params.penalty_last_n);
+                    continue;
+                }
                 break;
             }
             const bool noop =
-                (cnstr == COMMON_SAMPLER_TYPE_PENALTIES &&
-                    (params.penalty_last_n == 0 ||
-                     (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f))) ||
                 (cnstr == COMMON_SAMPLER_TYPE_DRY &&
                     (params.dry_multiplier == 0.0f || params.dry_base < 1.0f || params.dry_penalty_last_n == 0)) ||
                 (cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma <= 0.0f);

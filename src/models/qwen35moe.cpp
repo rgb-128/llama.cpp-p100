@@ -617,6 +617,31 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
 
+    // No outputs requested: MTP catch-up over target's verified tokens only writes K/V into the draft cache.
+    static const bool kv_only = [] {
+        const char * e = getenv("LLAMA_MTP_KV_ONLY");
+        return !e || atoi(e) != 0;
+    }();
+    if (kv_only && n_outputs == 0) {
+        ggml_tensor * k_st = Kcur;
+        ggml_tensor * v_st = Vcur;
+        if ((size_t) il < inp_attn->self_k_rot.size() && inp_attn->self_k_rot[il]) {
+            k_st = llama_mul_mat_hadamard(ctx0, k_st, inp_attn->self_k_rot[il]);
+        }
+        if ((size_t) il < inp_attn->self_v_rot.size() && inp_attn->self_v_rot[il]) {
+            v_st = llama_mul_mat_hadamard(ctx0, v_st, inp_attn->self_v_rot[il]);
+        }
+        ggml_build_forward_expand(gf, v_st);
+        ggml_build_forward_expand(gf, k_st);
+        const auto * mctx_cur = inp_attn->mctx;
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_st, inp_attn->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_st, inp_attn->get_v_idxs(), il));
+        GGML_UNUSED(gate);
+        GGML_UNUSED(Qcur);
+        GGML_UNUSED(inp_out_ids);
+        return;
+    }
+
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
@@ -689,7 +714,8 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     cb(cur, "mtp_shared_head_norm", -1);
 
-    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head
+                         : model.output_draft ? model.output_draft : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
     cur = build_lora_mm(head_w, cur, head_s);
