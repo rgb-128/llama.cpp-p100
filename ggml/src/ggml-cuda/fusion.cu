@@ -2179,10 +2179,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 out_nodes[1] = i + ops.size() - 1;
 
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
-                        ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
-                    return ops.size() - 1;
+                        ggml_cuda_should_use_topk_moe(node, logits, weights, ids)) {
+                    if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
+                        ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                        return ops.size() - 1;
+                    }
+                    // Stage overlapping outputs in pool memory so fused TOPK_MOE always runs deterministically
+                    // regardless of allocator buffer placement (Kmic-68 OPTLOG 316; GGML_CUDA_TOPK_MOE_STAGE=0 disables).
+                    static const bool stage_moe = [] { const char * e = getenv("GGML_CUDA_TOPK_MOE_STAGE"); return !e || atoi(e) != 0; }();
+                    if (stage_moe) {
+                        const size_t nb_w = ggml_nbytes(weights);
+                        const size_t nb_i = ggml_nbytes(ids);
+                        ggml_cuda_pool_alloc<char> w_tmp(cuda_ctx->pool(), nb_w);
+                        ggml_cuda_pool_alloc<char> i_tmp(cuda_ctx->pool(), nb_i);
+                        ggml_tensor w_staged = *weights;
+                        ggml_tensor i_staged = *ids;
+                        w_staged.data = w_tmp.ptr;
+                        i_staged.data = i_tmp.ptr;
+                        ggml_cuda_op_topk_moe(*cuda_ctx, logits, &w_staged, &i_staged, denom, scale, bias, args);
+                        CUDA_CHECK(cudaMemcpyAsync(weights->data, w_tmp.ptr, nb_w, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                        CUDA_CHECK(cudaMemcpyAsync(ids->data,     i_tmp.ptr, nb_i, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                        return ops.size() - 1;
+                    }
                 }
             } else if (!args.norm && !args.prob_bias) {
                 //special case gpt-oss, no norm, no bias.
@@ -2194,10 +2212,26 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
                 int out_nodes[2] = { i + 1, i + 5 };
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
-                        ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
-                    return ops.size() - 1;
+                        ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids)) {
+                    if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
+                        ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                        return ops.size() - 1;
+                    }
+                    static const bool stage_moe = [] { const char * e = getenv("GGML_CUDA_TOPK_MOE_STAGE"); return !e || atoi(e) != 0; }();
+                    if (stage_moe) {
+                        const size_t nb_w = ggml_nbytes(weights);
+                        const size_t nb_i = ggml_nbytes(ids);
+                        ggml_cuda_pool_alloc<char> w_tmp(cuda_ctx->pool(), nb_w);
+                        ggml_cuda_pool_alloc<char> i_tmp(cuda_ctx->pool(), nb_i);
+                        ggml_tensor w_staged = *weights;
+                        ggml_tensor i_staged = *ids;
+                        w_staged.data = w_tmp.ptr;
+                        i_staged.data = i_tmp.ptr;
+                        ggml_cuda_op_topk_moe(*cuda_ctx, logits, &w_staged, &i_staged, denom, scale, bias, args);
+                        CUDA_CHECK(cudaMemcpyAsync(weights->data, w_tmp.ptr, nb_w, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                        CUDA_CHECK(cudaMemcpyAsync(ids->data,     i_tmp.ptr, nb_i, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                        return ops.size() - 1;
+                    }
                 }
             }
         }

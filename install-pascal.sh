@@ -12,7 +12,6 @@ JOBS="$(nproc 2>/dev/null || echo 4)"
 CHECK_ONLY=0
 INSTALL_DEPS=0
 BUILD_TESTS=0
-SASS_BLOBS=0
 
 usage() {
     cat <<'EOF'
@@ -29,7 +28,6 @@ Options:
   --build-dir DIR     Custom CMake build directory (default: build-p100 or build-sm61)
   --jobs N            Parallel compile jobs (default: nproc)
   --with-tests        Also build test-backend-ops for kernel verification
-  --sass-blobs        Opt in to Kmic-68 precompiled sm_60 SASS cubins (default: OFF)
   -h, --help          Show this help
 EOF
 }
@@ -42,7 +40,6 @@ while [[ $# -gt 0 ]]; do
         --build-dir)    BUILD_DIR="${2:-}"; shift 2 ;;
         --jobs)         JOBS="${2:-}"; shift 2 ;;
         --with-tests)   BUILD_TESTS=1; shift ;;
-        --sass-blobs)   SASS_BLOBS=1; shift ;;
         -h|--help)      usage; exit 0 ;;
         *)              echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
@@ -184,13 +181,7 @@ else
     echo "[GEN]  Unix Makefiles (install ninja-build for faster builds)"
 fi
 
-SASS_FLAG="OFF"
-if [[ "$SASS_BLOBS" -eq 1 ]]; then
-    SASS_FLAG="ON"
-fi
-
-echo "[PLAN] Arch: sm_${CUDA_ARCH} (single-arch, unlocks Pascal fast paths)"
-echo "       SASS blobs: ${SASS_FLAG}"
+echo "[PLAN] Arch: sm_${CUDA_ARCH} (single-arch, unlocks Pascal fast paths; 100% pure source)"
 echo "       Build dir: ${BUILD_DIR}"
 echo "       Jobs: ${JOBS}"
 
@@ -218,7 +209,6 @@ cmake "${GEN_ARGS[@]}" \
     -DCUDAToolkit_ROOT="${CUDA_ROOT}" \
     -DGGML_CUDA=ON \
     -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
-    -DGGML_CUDA_P100_SASS_BLOBS="${SASS_FLAG}" \
     -DLLAMA_BUILD_TESTS="${TEST_FLAG}" \
     -DLLAMA_BUILD_EXAMPLES=OFF
 

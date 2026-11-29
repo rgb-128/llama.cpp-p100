@@ -149,11 +149,6 @@ if (CUDAToolkit_FOUND)
                 "Pass -DCMAKE_CUDA_ARCHITECTURES=60 (Tesla P100) or -DCMAKE_CUDA_ARCHITECTURES=61 (P40/1080 Ti) alone.")
         endif()
     endif()
-    if (GGML_CUDA_P100_SASS_BLOBS AND NOT _ggml_cuda_only_sm60)
-        message(WARNING
-            "GGML_CUDA_P100_SASS_BLOBS=ON only applies to single-arch sm_60 (Tesla P100) builds "
-            "(current CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}).")
-    endif()
 
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
@@ -196,11 +191,6 @@ if (CUDAToolkit_FOUND)
 
     if (GGML_CUDA_NO_PEER_COPY)
         add_compile_definitions(GGML_CUDA_NO_PEER_COPY)
-    endif()
-
-    if (GGML_CUDA_P100_SASS_BLOBS)
-        add_compile_definitions(GGML_CUDA_P100_SASS_BLOBS)
-        message(STATUS "P100 precompiled sm_60 SASS cubin blobs enabled (opt-in)")
     endif()
 
     if (GGML_CUDA_CCCL_VERSION)

@@ -1083,6 +1083,7 @@ struct ggml_cuda_ar_pipeline {
     bool     pascal_p2p_pairs; // true when GPUs form bidirectional P2P pairs (0<->1, 2<->3)
     bool     pascal_host_max_set;
     size_t   host_max;     // pascal: optional cap (GGML_CUDA_AR_HOST_MAX)
+    size_t   pascal_4gpu_max_bytes; // pascal 4-GPU: hand off large prefill buffers to DMA butterfly (0 = always Pascal)
     size_t   p2p_threshold; // pascal: byte threshold above which BAR-P2P path is used
     size_t   pascal_bf16_threshold; // pascal: byte threshold for BF16 wire on DDIO path (0 = always F32)
     int      pascal_blocks_override; // optional GGML_CUDA_AR_PASCAL_BLOCKS override
@@ -1322,6 +1323,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->pascal                 = pascal_fast;
     p->pascal_host_max_set    = getenv("GGML_CUDA_AR_HOST_MAX") != nullptr;
     p->host_max               = ggml_cuda_ar_env_u64("GGML_CUDA_AR_HOST_MAX", GGML_CUDA_AR_MAX_BYTES);
+    p->pascal_4gpu_max_bytes  = ggml_cuda_ar_env_u64("GGML_CUDA_AR_PASCAL_4GPU_MAX_BYTES", 4 * 1024 * 1024);
     p->p2p_threshold          = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_THRESHOLD", 256 * 1024);
     p->pascal_bf16_threshold  = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 128 * 1024);
     p->pascal_blocks_override = (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_PASCAL_BLOCKS", 0);
@@ -2225,6 +2227,11 @@ bool ggml_cuda_ar_allreduce(
         }
         if (n == 3) {
             return ggml_cuda_ar_pascal_dispatch_n<3>(p, backends, tensors, input_type, ne, input_nbytes, compute_flag);
+        }
+        // On 4x Pascal, zero-sync DDIO/BAR1 crushes latency-bound decode/MTP (<= 512 KiB), while
+        // multi-MB prefill tensors run faster through the meta-backend's hardware DMA butterfly.
+        if (p->pascal_4gpu_max_bytes > 0 && input_nbytes > p->pascal_4gpu_max_bytes) {
+            return false;
         }
         return ggml_cuda_ar_pascal_dispatch_n<4>(p, backends, tensors, input_type, ne, input_nbytes, compute_flag);
     }

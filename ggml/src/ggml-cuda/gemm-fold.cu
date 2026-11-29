@@ -30,10 +30,6 @@
 
 #include "convert.cuh"
 #include "unary.cuh"
-#ifdef GGML_CUDA_P100_SASS_BLOBS
-#include <cuda.h>
-#include "gemm-fold-u2-sass.h"
-#endif
 
 #include <algorithm>
 #include <unordered_map>
@@ -602,39 +598,10 @@ static int ggml_cuda_gemm_fold_env(const char * name, int def) {
     return s ? atoi(s) : def;
 }
 
-// gemm_fold_kernel_u2 through its register-bank-fixed SASS (gemm-fold-u2-sass.h, opt-in via
-// -DGGML_CUDA_P100_SASS_BLOBS=ON): ptxas leaves ~40% of the HFMA2s with two operands in one register
-// bank; renaming registers removes most of those stalls without changing any instruction. Loaded once
-// per device; if disabled, unavailable, or GGML_CUDA_GEMM_FOLD_SASS=0, the compiled kernel runs instead.
+// Launch the pure-source compiled gemm_fold_kernel_u2 (paired or single).
 static void gemm_fold_launch_u2(const bool pair, const dim3 grid, cudaStream_t stream,
         const half * W, const half * X, const float * cs, float * Y, int M, int N, int K, int64_t sy,
         const half * W2, float * Y2, int Ms, int64_t sy2) {
-#ifdef GGML_CUDA_P100_SASS_BLOBS
-    static const bool sass_env = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_SASS", 1) != 0;
-    static int        state[GGML_CUDA_MAX_DEVICES][2] = {};   // 0 not tried, 1 loaded, -1 unavailable
-    static CUfunction fn[GGML_CUDA_MAX_DEVICES][2]    = {};
-    if (sass_env) {
-        int dev = 0;
-        CUDA_CHECK(cudaGetDevice(&dev));
-        int & st = state[dev][pair];
-        if (st == 0) {
-            CUmodule mod;
-            const void * img  = pair ? (const void *) gemm_fold_u2_sass_1 : (const void *) gemm_fold_u2_sass_0;
-            const char * name = pair ? gemm_fold_u2_sass_name_1 : gemm_fold_u2_sass_name_0;
-            st = cuModuleLoadData(&mod, img) == CUDA_SUCCESS && cuModuleGetFunction(&fn[dev][pair], mod, name) == CUDA_SUCCESS ? 1 : -1;
-            if (st < 0) {
-                GGML_LOG_WARN("%s: bank-fixed u2 SASS unavailable, using the compiled kernel\n", __func__);
-            }
-        }
-        if (st > 0) {
-            void * args[] = {&W, &X, &cs, &Y, &M, &N, &K, &sy, &W2, &Y2, &Ms, &sy2};
-            if (cuLaunchKernel(fn[dev][pair], grid.x, grid.y, grid.z, 256, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS) {
-                GGML_ABORT("cuLaunchKernel failed for the u2 SASS");
-            }
-            return;
-        }
-    }
-#endif
     if (pair) {
         gemm_fold_kernel_u2<true><<<grid, 256, 0, stream>>>(W, X, cs, Y, M, N, K, sy, W2, Y2, Ms, sy2);
     } else {
@@ -660,10 +627,14 @@ static int ggml_cuda_gemm_fold_xexp() {
     return v;
 }
 
-static int ggml_cuda_gemm_fold_min_rows() {
-    // below this many rows a 128-row tile leaves most SMs idle; those (small) matmuls run in fp32 cuBLAS
-    static const int v = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_MINROWS", 1024);
-    return v;
+static int ggml_cuda_gemm_fold_min_rows(const int64_t K) {
+    // below this many rows a 128-row tile leaves most SMs idle; wide-K projections (K >= 4096,
+    // e.g. Flash-Next hc_down 320x10240) still saturate SMs from 320 rows up (Kmic-68 OPTLOG 341).
+    static const int env = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_MINROWS", -1);
+    if (env >= 0) {
+        return env;
+    }
+    return K >= 4096 ? 320 : 1024;
 }
 
 static bool ggml_cuda_gemm_fold_eligible(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -677,7 +648,7 @@ static bool ggml_cuda_gemm_fold_eligible(ggml_backend_cuda_context & ctx, const 
 
 bool ggml_cuda_gemm_fold_wants_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                    const ggml_tensor * dst) {
-    return ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) && src0->ne[1] < ggml_cuda_gemm_fold_min_rows();
+    return ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) && src0->ne[1] < ggml_cuda_gemm_fold_min_rows(src0->ne[0]);
 }
 
 // Per-device token-chunked exchange state (GGML_CUDA_XCHG_CHUNKS) kept outside common.cuh.
@@ -816,7 +787,7 @@ bool ggml_cuda_gemm_fold_take_partner_done() {
 
 static bool gemm_fold_shape_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                const ggml_tensor * dst) {
-    if (!ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) || src0->ne[1] < ggml_cuda_gemm_fold_min_rows()) {
+    if (!ggml_cuda_gemm_fold_eligible(ctx, src0, src1, dst) || src0->ne[1] < ggml_cuda_gemm_fold_min_rows(src0->ne[0])) {
         return false;
     }
     const int64_t K = src0->ne[0];
@@ -983,7 +954,7 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
             pt->type == GGML_TYPE_F32 &&
             (pt->src[0]->type == GGML_TYPE_F16 || ggml_get_to_fp16_cuda(pt->src[0]->type) != nullptr) &&
             pt->src[0]->ne[0] == K &&
-            pt->src[0]->ne[1] >= ggml_cuda_gemm_fold_min_rows() && pt->src[0]->ne[1] % 4 == 0 &&
+            pt->src[0]->ne[1] >= ggml_cuda_gemm_fold_min_rows(pt->src[0]->ne[0]) && pt->src[0]->ne[1] % 4 == 0 &&
             pt->src[0]->ne[1] + M <= INT_MAX && pt->ne[1] == N && pt->op_params[0] == dst->op_params[0] &&
             ggml_cuda_gemm_fold_eligible(ctx, pt->src[0], src1, pt) && ggml_is_contiguous(pt->src[0]) &&
             ggml_is_contiguous(pt) && pt->src[0]->ne[2] == 1 && pt->src[0]->ne[3] == 1) {

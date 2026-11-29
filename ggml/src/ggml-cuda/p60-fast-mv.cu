@@ -989,9 +989,11 @@ bool ggml_cuda_p60_mv_q8_0_try(ggml_backend_cuda_context & ctx, const ggml_tenso
             p60_zero_pad_cols(dst, ncols_active, stream);
             return true;
         }
-        // Single-column wide Q8_0 (K=1024..2560, nrows > 1024, e.g. GDN wqkv 2560x2560, linear_attn_out 1536x2560):
-        // SMEM-cached X avoids quantize_row_q8_1 launch; multi-column stays on mmvq-f16 unless GGML_CUDA_P60_Q8_WIDE=1.
-        if (ncols_active == 1 && nrows > 1024 && K >= 1024 && K <= 2560) {
+        // Single-column wide Q8_0 (K=1024..2560):
+        // SMEM-cached X avoids quantize_row_q8_1 launch and preserves direct-FP32 accuracy on K=2560
+        // output heads (lifting Flash-Next MTP acceptance to 58-60%), while capping K<=2048 at 16384
+        // rows so giant single-GPU LM heads (35B 248k, LFM2.5 65k) stream on mmvq/mmvq-gp100.
+        if (ncols_active == 1 && nrows > 1024 && (K >= 2560 || nrows <= 16384) && K >= 1024 && K <= 2560) {
             constexpr int KS = 1;
             const int nblk = (int) ((nrows + 7) / 8);
             const size_t smem_x = (size_t) K * sizeof(float);

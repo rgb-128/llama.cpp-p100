@@ -4025,7 +4025,9 @@ private:
             if (spec_pad) {
                 const int n_max = common_speculative_n_max(spec.get());
                 const int n_real = (int) draft.size();
-                if (n_real < n_max && n_max <= slot.get_n_draft_max()) {
+                // Do not pad empty drafts from prompt-scanning drafters (e.g. ngram-simple) where
+                // most steps produce 0 draft tokens and impl_last[seq_id] remains null.
+                if ((n_real > 0 || !spec_reads_prompt) && n_real < n_max && n_max <= slot.get_n_draft_max()) {
                     draft.resize(n_max, draft.empty() ? slot.sampled : draft.back());
                     slot.spec_n_real = n_real;
                 }
@@ -5148,7 +5150,10 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                const size_t n_acc_report = (slot.spec_is_replay && accepted.size() > 1)
+                    ? accepted.size() - 2
+                    : accepted.size() - 1;
+                common_speculative_accept(spec.get(), slot.id, n_acc_report);
 
                 slot.spec_draft = std::move(accepted);
             }

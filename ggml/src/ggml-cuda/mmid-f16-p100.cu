@@ -1186,7 +1186,9 @@ bool ggml_cuda_mmid_f16_p100_try(
     const size_t w16_bytes = w16_nelem * sizeof(half);
 
     bool use_predeq = false;
-    if (to_fp16 != nullptr && predeq_env != 0 && (predeq_env == 1 || !otf_ok)) {
+    // Only pre-dequantize all experts (!otf_ok, e.g. Q2_0) when each expert averages >= 32 tokens
+    // so the full-layer FP16 dequant amortizes; sparse prompts stay on active-expert MMQ/MMVQ.
+    if (to_fp16 != nullptr && predeq_env != 0 && (predeq_env == 1 || (!otf_ok && ncols_opt >= 32))) {
         if (w16_bytes <= w16_hwm[id]) {
             use_predeq = true;
         } else {

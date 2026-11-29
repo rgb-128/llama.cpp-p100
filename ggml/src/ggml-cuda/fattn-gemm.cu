@@ -33,10 +33,6 @@
 #include "convert.cuh"
 
 #include <cublas_v2.h>
-#ifdef GGML_CUDA_P100_SASS_BLOBS
-#include <cuda.h>
-#include "fattn-fold-sass.h"
-#endif
 #include <algorithm>
 #include <mutex>
 #include <vector>
@@ -1319,54 +1315,6 @@ static int ggml_cuda_fa_fold_env(const char * name, int def) {
     return s ? atoi(s) : def;
 }
 
-// fa_fold_qk2 / fa_fold_pv2 through their register-bank-fixed SASS (fattn-fold-sass.h, opt-in via
-// -DGGML_CUDA_P100_SASS_BLOBS=ON; bit-identical to the compiled kernel, only register names differ).
-// Loaded once per device; false (run the compiled kernel) when disabled, unavailable, or GGML_CUDA_FA_SASS=0.
-static bool fa_fold_sass_launch(const int which, const dim3 grid, cudaStream_t stream, void ** args) {
-#ifdef GGML_CUDA_P100_SASS_BLOBS
-    static const bool on = ggml_cuda_fa_fold_env("GGML_CUDA_FA_SASS", 1) != 0;
-    static int        state[GGML_CUDA_MAX_DEVICES][2] = {};
-    static CUfunction fn[GGML_CUDA_MAX_DEVICES][2]    = {};
-    if (!on) {
-        return false;
-    }
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    int & st = state[dev][which];
-    if (st == 0) {
-        CUmodule mod;
-        const void * img  = which == 0 ? (const void *) fattn_fold_sass_qk2 : (const void *) fattn_fold_sass_pv2;
-        const char * name = which == 0 ? fattn_fold_sass_name_qk2 : fattn_fold_sass_name_pv2;
-        // GGML_CUDA_FA_SASS_DIR (development): load qk2.cubin / pv2.cubin from a directory instead
-        const char * dir = getenv("GGML_CUDA_FA_SASS_DIR");
-        CUresult r;
-        if (dir) {
-            const std::string path = std::string(dir) + (which == 0 ? "/qk2.cubin" : "/pv2.cubin");
-            r = cuModuleLoad(&mod, path.c_str());
-        } else {
-            r = cuModuleLoadData(&mod, img);
-        }
-        st = r == CUDA_SUCCESS && cuModuleGetFunction(&fn[dev][which], mod, name) == CUDA_SUCCESS ? 1 : -1;
-        if (st < 0) {
-            GGML_LOG_WARN("%s: bank-fixed fold attention SASS unavailable, using the compiled kernel\n", __func__);
-        }
-    }
-    if (st < 0) {
-        return false;
-    }
-    if (cuLaunchKernel(fn[dev][which], grid.x, grid.y, grid.z, 256, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS) {
-        GGML_ABORT("cuLaunchKernel failed for the fold attention SASS");
-    }
-    return true;
-#else
-    GGML_UNUSED(which);
-    GGML_UNUSED(grid);
-    GGML_UNUSED(stream);
-    GGML_UNUSED(args);
-    return false;
-#endif
-}
-
 // GGML_CUDA_FA_FOLD: 0 off, 1 (default) q4_0 and q8_0 K/V in any combination, 2 additionally f16 K and/or V.
 static bool fa_fold_type_ok(const ggml_tensor * t, const int mode) {
     switch (t->type) {
@@ -1378,12 +1326,22 @@ static bool fa_fold_type_ok(const ggml_tensor * t, const int mode) {
     }
 }
 
+static bool ggml_cuda_fa_gemm_prec32_explicit() {
+    static const bool v = [] {
+        const char * s = getenv("GGML_CUDA_FA_GEMM_PREC");
+        return s != nullptr && atoi(s) != 16;
+    }();
+    return v;
+}
+
 static bool ggml_cuda_fa_fold_usable(const ggml_tensor * dst) {
     static const int mode = ggml_cuda_fa_fold_env("GGML_CUDA_FA_FOLD", 1);
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return mode != 0 && !ggml_cuda_fa_gemm_prec32() &&
+    // fa_fold uses pure-source HFMA2 with 128-key FP32 folds and does not call cuBLAS, so only an
+    // explicit GGML_CUDA_FA_GEMM_PREC=32 disables it (not the cuBLAS 12.8/12.9 fallback).
+    return mode != 0 && !ggml_cuda_fa_gemm_prec32_explicit() &&
         fa_fold_type_ok(K, mode) && fa_fold_type_ok(V, mode) &&
         K->ne[0] == V->ne[0] && K->ne[0] % 128 == 0 && K->ne[0] <= 512 &&
         K->ne[2] == V->ne[2] && Q->ne[1]*(Q->ne[2]/K->ne[2]) <= 65535*fa_fold::BN;
@@ -1642,15 +1600,8 @@ static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_
             }
             {
                 const dim3 grid(ntile, (N + BN - 1)/BN, nz);
-                const half * a_k = K16.ptr; const half * a_q = Qf16.ptr; const half * a_m = mview.data;
-                const float * a_mf = mask_first.ptr; int64_t a_sm = s_mask; half * a_p = P.ptr;
-                float * a_mt = mt.ptr; float * a_lt = lt.ptr; int a_D = (int) D, a_N = (int) N, a_nt = (int) nt, a_C = (int) C;
-                fa_fold_split a_g = g; bool a_pf = prefix;
-                void * args[] = {&a_k, &a_q, &a_m, &a_mf, &a_sm, &a_p, &a_mt, &a_lt, &a_D, &a_N, &a_nt, &a_C, &a_g, &a_pf};
-                if (!fa_fold_sass_launch(0, grid, stream, args)) {
-                    fa_fold_qk2<<<grid, 256, 0, stream>>>(a_k, a_q, a_m, a_mf, a_sm,
-                        a_p, a_mt, a_lt, a_D, a_N, a_nt, a_C, a_g, a_pf);
-                }
+                fa_fold_qk2<<<grid, 256, 0, stream>>>(K16.ptr, Qf16.ptr, mview.data, mask_first.ptr, s_mask,
+                    P.ptr, mt.ptr, lt.ptr, (int) D, (int) N, (int) nt, (int) C, g, prefix);
                 CUDA_CHECK(cudaGetLastError());
             }
             if (oracle) {
@@ -1686,15 +1637,8 @@ static void ggml_cuda_flash_attn_ext_fold(ggml_backend_cuda_context & ctx, ggml_
             {
                 const dim3 grid(DV/BM, (N + BN - 1)/BN, nz);
                 static const bool pv2 = ggml_cuda_fa_fold_env("GGML_CUDA_FA_PV2", 1) != 0;
-                const half2 * a_v = Vp.ptr; const half * a_p = P.ptr; const float * a_mt = mt.ptr; const float * a_lt = lt.ptr;
-                const float * a_mi = m_cur; float * a_mo = m_nxt; float * a_l = l_state.ptr;
-                const float * a_oi = O_cur; float * a_oo = O_nxt; int a_DV = (int) DV, a_N = (int) N, a_C = (int) C, a_nti = ntile;
-                const float * a_mf = mask_first.ptr; int a_nt = (int) nt; fa_fold_split a_g = g; bool a_pf = prefix;
-                void * args[] = {&a_v, &a_p, &a_mt, &a_lt, &a_mi, &a_mo, &a_l, &a_oi, &a_oo, &a_DV, &a_N, &a_C, &a_nti, &a_mf, &a_nt, &a_g, &a_pf};
-                if (!pv2 || !fa_fold_sass_launch(1, grid, stream, args)) {
-                    (pv2 ? fa_fold_pv2 : fa_fold_pv)<<<grid, 256, 0, stream>>>(a_v, a_p, a_mt, a_lt, a_mi, a_mo, a_l,
-                        a_oi, a_oo, a_DV, a_N, a_C, a_nti, a_mf, a_nt, a_g, a_pf);
-                }
+                (pv2 ? fa_fold_pv2 : fa_fold_pv)<<<grid, 256, 0, stream>>>(Vp.ptr, P.ptr, mt.ptr, lt.ptr, m_cur, m_nxt, l_state.ptr,
+                    O_cur, O_nxt, (int) DV, (int) N, (int) C, ntile, mask_first.ptr, (int) nt, g, prefix);
                 CUDA_CHECK(cudaGetLastError());
             }
             std::swap(O_cur, O_nxt);
@@ -1812,7 +1756,6 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     cudaStream_t stream = ctx.stream();
     cublasHandle_t cublas = ctx.cublas_handle();
-    CUBLAS_CHECK(cublasSetStream(cublas, stream));
 
     // Chunk size is bounded by the score-matrix scratch: S is nkv_c*nt*gqa floats.
     // 2048 keeps that near 100 MB at nt=2048, gqa=6, versus 512 MiB for the tile
