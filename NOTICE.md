@@ -3,16 +3,22 @@ All code in this repository is open-source MIT and carries patches and derived k
 
 - Kmic-68/llama.cpp, branch p100-optimizations (MIT). Copyright (c) 2026 Kmic-68 and
   contributors (git authors Kaden, Tyler/Keoian, kane/KaneQuah). Pascal (sm_60) matvec,
-  flash-attention, fold-GEMM, opt-in register-renamed sm_60 SASS cubins, gated-delta-net,
-  GLM KDA fusion, and Inkling-2 indexed-bias FlashAttention / tensor-split foundations, plus
-  fixed-width speculative verify, MTP draft vocab handling, and server padded verify.
+  flash-attention, fold-GEMM (including 4-chunk exchange overlap and mixed-quant pairing),
+  opt-in register-renamed sm_60 SASS cubins, gated-delta-net, GLM KDA fusion, and Inkling-2
+  indexed-bias FlashAttention / tensor-split foundations, plus fixed-width speculative verify,
+  MTP draft vocab handling, and server padded verify.
 - sbendhiba/llama-cpp-pascal-patches (MIT). Persistent cooperative sm_60 layer halves
   (p60-mega.cu, p60-mega-t.cu, p60-fa.cu, p60-mt.cuh, p60-mega-match.cuh), vec_dot_q6_K_q8_1_p100
   (vdr=4), and LLAMA_MMVQ_MMID_MAX MoE MMVQ batch cap.
+- Mrinohk/qwen36-p100-patches (MIT). Qwen3.6 sm_60 persistent-kernel matching extensions
+  (Q5_K/Q6_K 1-token MoE templates, final-layer out_ids identity match, ADD_NORM guard),
+  p60_mul_mat_q8_0_t, MTP draft-vocab trimming, and penalty-aware sampling prefilter.
 - qr0n/p100-llama-cpp (MIT). Subnormal-FP16x2 GP100 matvec design (mmvq-gp100.cu / .cuh),
   batched copy (cpy-batch.cu), Pascal top-k (top-k.cu), and Pascal MMQ tile tuning.
 - junkgpulab/llama.cpp-p100 (MIT). Padded speculative-verify NaN fix, GDN in-place gather buffer
   fix, compact KQ mask scoping to qwen35, per-card MoE cache budget, and initial sm_60 CMake preset.
+- rgb-128/project-maya (MIT). O(1) 4-way 3-gram lossless SuffixDrafter algorithm adapted into
+  common/speculative.cpp (LLAMA_SPEC_SUFFIX=1) and GPU-local NUMA placement patterns.
 - poisonxa16/PXA (MIT host utility code only; zero closed-source PXQN binaries). Multi-socket
   NUMA interleaving design adapted in src/llama-numa-il.h.
 - JonathanColetti: the DFlash2 draft head for Qwen3.8-27B used with --spec-type draft-dflash

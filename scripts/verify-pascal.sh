@@ -80,7 +80,7 @@ echo "[PASS] All ${#OPS[@]} CUDA op test suites passed."
 if [[ "$SKIP_AR_PARITY" -eq 0 && -n "$MODEL" && -x "$COMP_BIN" ]]; then
     GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l || echo 0)"
     PROMPT="Write a short Python function that computes the nth Fibonacci number iteratively."
-    for ng in 2 4; do
+    for ng in 2 3 4; do
         if [[ "$GPU_COUNT" -ge "$ng" ]]; then
             DEVS="$(seq -s, 0 $((ng - 1)))"
             echo "[TEST] ${ng}x GPU AllReduce greedy parity (internal BAR-P2P vs mapped-RAM vs butterfly) ..."

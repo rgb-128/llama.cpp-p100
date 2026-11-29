@@ -114,8 +114,16 @@ if [[ -f "$MODEL" ]]; then
 fi
 TOTAL_VRAM_MB="$(nvidia-smi --id="$CUDA_DEVS" --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | awk '{s+=$1} END{print s+0}' || echo 0)"
 [[ -z "$TOTAL_VRAM_MB" || "$TOTAL_VRAM_MB" -lt 1024 ]] && TOTAL_VRAM_MB=$((NUM_GPUS * 16000))
+EXTRA_STR=" ${EXTRA_ARGS[*]:-} "
+EFFECTIVE_BYTES="$MODEL_BYTES"
+IS_FLASH_NEXT=0
+if [[ "$MODEL" =~ [Ff]lash.?[Nn]ext|qwen4exp ]]; then
+    IS_FLASH_NEXT=1
+    # per_layer_token_embd.weight (~27.5 GiB) stays in host RAM; size VRAM check against GPU-resident weights
+    EFFECTIVE_BYTES=$((MODEL_BYTES > 29000000000 ? MODEL_BYTES - 29000000000 : MODEL_BYTES))
+fi
 MODEL_EXCEEDS_VRAM=0
-if [[ "$MODEL_BYTES" -gt $(( (TOTAL_VRAM_MB - 1024) * 1024 * 1024 )) ]]; then
+if [[ "$EFFECTIVE_BYTES" -gt $(( (TOTAL_VRAM_MB - 1536) * 1024 * 1024 )) ]]; then
     MODEL_EXCEEDS_VRAM=1
 fi
 
@@ -126,14 +134,14 @@ if [[ "$NUM_GPUS" -gt 1 ]]; then
     if [[ "$SPLIT" == "auto" ]]; then
         SPLIT_AUTO=1
         # Host-expert >VRAM MoEs use per-GPU MoE caching (-sm layer).
-        # In-VRAM 2-GPU and 4-GPU rigs use Pascal zero-sync AllReduce (-sm tensor).
-        # 3-GPU rigs use layer split. Unsupported tensor architectures auto-fallback below.
+        # In-VRAM 2-GPU, 3-GPU, and 4-GPU rigs use Pascal zero-sync AllReduce (-sm tensor).
+        # Unsupported tensor architectures auto-fallback below.
         if [[ "$MODEL_EXCEEDS_VRAM" -eq 1 ]]; then
             SPLIT="layer"
         elif [[ "$MODEL" =~ Qwen3\.[56]-35B-A3B ]]; then
-            # Persistent P60 cooperative layer halves run 40% faster under layer split (~121 t/s)
+            # Persistent P60 cooperative layer halves run 40% faster under layer split (~125+ t/s)
             SPLIT="layer"
-        elif [[ "$NUM_GPUS" -eq 2 || "$NUM_GPUS" -eq 4 ]]; then
+        elif [[ "$NUM_GPUS" -ge 2 && "$NUM_GPUS" -le 4 ]]; then
             SPLIT="tensor"
         else
             SPLIT="layer"
@@ -142,23 +150,21 @@ if [[ "$NUM_GPUS" -gt 1 ]]; then
     SPLIT_ARGS=(-sm "$SPLIT")
 fi
 
-# Optional auto flags for large >VRAM MoE models (non-intrusive: never overrides explicit user args)
+# Optional auto flags for large >VRAM MoE and PLE models (non-intrusive: never overrides explicit user args)
 MOE_EXTRA_ARGS=()
 NGL_ARGS=(-ngl 99)
-if [[ "$MODEL_EXCEEDS_VRAM" -eq 1 ]]; then
-    EXTRA_STR=" ${EXTRA_ARGS[*]:-} "
-    EFFECTIVE_BYTES="$MODEL_BYTES"
-    if [[ "$MODEL" =~ [Ff]lash.?[Nn]ext|qwen4exp ]]; then
-        if [[ "$EXTRA_STR" != *" -ot "* && "$EXTRA_STR" != *" --override-tensor "* ]]; then
-            MOE_EXTRA_ARGS+=(-ot 'per_layer_token_embd\.weight=CPU')
-        fi
-        # per_layer_token_embd.weight (~27.5 GiB) stays in host RAM; check if remaining weights fit in VRAM
-        EFFECTIVE_BYTES=$((MODEL_BYTES > 29000000000 ? MODEL_BYTES - 29000000000 : MODEL_BYTES))
+if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
+    if [[ "$EXTRA_STR" != *" -ot "* && "$EXTRA_STR" != *" --override-tensor "* ]]; then
+        MOE_EXTRA_ARGS+=(-ot 'per_layer_token_embd\.weight=CPU')
     fi
+fi
+if [[ "$MODEL_EXCEEDS_VRAM" -eq 1 || "$IS_FLASH_NEXT" -eq 1 ]]; then
     MEM_AVAIL_GB="$(awk '/MemAvailable:/ {print int($2/1048576)}' /proc/meminfo 2>/dev/null || echo 0)"
     if [[ "$MEM_AVAIL_GB" -ge 64 ]] && [[ "$EXTRA_STR" != *" -lzm "* && "$EXTRA_STR" != *" --lazy-mode "* ]]; then
         MOE_EXTRA_ARGS+=(-lzm off)
     fi
+fi
+if [[ "$MODEL_EXCEEDS_VRAM" -eq 1 ]]; then
     if [[ "$EFFECTIVE_BYTES" -gt $(( (TOTAL_VRAM_MB - 1536) * 1024 * 1024 )) ]]; then
         if [[ "$EXTRA_STR" != *" -ngl "* && "$EXTRA_STR" != *" --n-gpu-layers "* && \
               "$EXTRA_STR" != *" -ncmoe "* && "$EXTRA_STR" != *" --n-cpu-moe "* && \
@@ -166,6 +172,9 @@ if [[ "$MODEL_EXCEEDS_VRAM" -eq 1 ]]; then
             if [[ "$MODEL" =~ [Mm]o[Ee]|[Ff]lash|GLM|DeepSeek|Mixtral|A[0-9]+B|26B-A4B|35B-A3B|39B-A ]]; then
                 CACHE_MIB=$(( (TOTAL_VRAM_MB * 65) / 100 ))
                 MOE_EXTRA_ARGS+=(-ncmoe 99 --moe-cache-mib "$CACHE_MIB")
+                if [[ "$EXTRA_STR" != *" --moe-cache-cpu-share "* ]]; then
+                    MOE_EXTRA_ARGS+=(--moe-cache-cpu-share 0.50)
+                fi
             else
                 # Dense >VRAM model: omit -ngl 99 so llama-server's built-in -fit on auto-offloads cleanly
                 NGL_ARGS=()
@@ -206,8 +215,8 @@ if [[ "$MODEL_EXCEEDS_VRAM" -eq 0 ]] && command -v numactl >/dev/null 2>&1; then
 fi
 
 # Choose CUDA Graph policy & speculative decoding args
-# Mode 3 (single-token graphs) is the Pascal default in llama.cpp-p100 and works for dense, MoE, and MTP.
-GRAPHS_VAL="3"
+# Mode 4 (decode + speculative verify graphs up to 8 tokens) is the Pascal default in llama.cpp-p100.
+GRAPHS_VAL="4"
 SPEC_ARGS=()
 if [[ -n "$DRAFT" ]]; then
     if [[ "$SPEC_TYPE" == "auto" ]]; then
@@ -238,7 +247,9 @@ if [[ -n "$DRAFT" ]]; then
             SPEC_ARGS+=(--spec-type draft-eagle3 --spec-draft-n-max "${DRAFT_MAX:-4}")
             ;;
         *)
-            SPEC_ARGS+=(--spec-type draft-mtp --spec-draft-n-max "${DRAFT_MAX:-4}")
+            MTP_DEF_MAX=4
+            [[ "$IS_FLASH_NEXT" -eq 1 ]] && MTP_DEF_MAX=3
+            SPEC_ARGS+=(--spec-type draft-mtp --spec-draft-n-max "${DRAFT_MAX:-$MTP_DEF_MAX}")
             [[ -n "$DRAFT_P_MIN" ]] && SPEC_ARGS+=(--spec-draft-p-min "$DRAFT_P_MIN")
             ;;
     esac
