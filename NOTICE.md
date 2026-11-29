@@ -1,12 +1,14 @@
 This tree is a fork of ggml-org/llama.cpp (MIT, Copyright (c) 2023-2026 The ggml authors).
 All code in this repository is open-source MIT and carries patches and derived kernels from:
 
-- Kmic-68/llama.cpp, branch p100-optimizations (MIT). Copyright (c) 2026 Kmic-68 and
+- Kmic-68/llama.cpp, branches p100-optimizations and p100-moe (MIT). Copyright (c) 2026 Kmic-68 and
   contributors (git authors Kaden, Tyler/Keoian, kane/KaneQuah). Pascal (sm_60) matvec,
-  flash-attention, fold-GEMM (including 4-chunk exchange overlap and mixed-quant pairing),
-  opt-in register-renamed sm_60 SASS cubins, gated-delta-net, GLM KDA fusion, and Inkling-2
-  indexed-bias FlashAttention / tensor-split foundations, plus fixed-width speculative verify,
-  MTP draft vocab handling, and server padded verify.
+  flash-attention, fold-GEMM (including 4-chunk exchange overlap, mixed-quant pairing, and
+  wide-K min_rows tuning), gated-delta-net, GLM KDA fusion, pool-staged TOPK_MOE fusion,
+  MTP catch-up cropping, and Inkling-2 indexed-bias FlashAttention / tensor-split foundations,
+  plus fixed-width speculative verify, MTP draft vocab handling, and server padded verify.
+  (Precompiled SASS cubin blobs were removed in v2026.11-pascal-r4 so the entire tree builds
+  100% from C++/CUDA source.)
 - sbendhiba/llama-cpp-pascal-patches (MIT). Persistent cooperative sm_60 layer halves
   (p60-mega.cu, p60-mega-t.cu, p60-fa.cu, p60-mt.cuh, p60-mega-match.cuh), vec_dot_q6_K_q8_1_p100
   (vdr=4), and LLAMA_MMVQ_MMID_MAX MoE MMVQ batch cap.
