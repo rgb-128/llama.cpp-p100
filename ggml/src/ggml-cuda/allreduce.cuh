@@ -27,3 +27,17 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Pascal Monolithic Multi-GPU CUDA Graph AllReduce helpers:
+// Allow an entire N-GPU decode/verify pass (all subgraphs + all AllReduces) to be
+// captured into one cudaGraphExec_t per GPU using device-side epoch tokens and a
+// dedicated 4-slot graph_arrival ring, cutting 256-516 host launches/tok down to N!
+bool ggml_cuda_ar_pascal_graph_supported(const ggml_cuda_ar_pipeline * pipeline);
+bool ggml_cuda_ar_pascal_graph_tensor_ok(const ggml_cuda_ar_pipeline * pipeline, const ggml_tensor * tensor);
+void ggml_cuda_ar_pascal_graph_begin_rank(ggml_cuda_ar_pipeline * pipeline, int rank, cudaStream_t stream);
+bool ggml_cuda_ar_pascal_graph_step_rank(
+    ggml_cuda_ar_pipeline * pipeline,
+    int                     rank,
+    int                     step_idx,
+    cudaStream_t            stream,
+    ggml_tensor           * tensor);
+

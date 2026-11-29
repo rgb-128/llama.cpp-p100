@@ -1951,8 +1951,12 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
 
-    void *                               comm_ctx       = nullptr;
-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    typedef bool (*ggml_backend_comm_graph_compute_t)(void * comm_ctx, struct ggml_cgraph ** subgraphs, size_t n_subgraphs);
+
+    void *                               comm_ctx           = nullptr;
+    ggml_backend_comm_allreduce_tensor_t comm_allreduce     = nullptr;
+    ggml_backend_comm_graph_compute_t    comm_graph_compute = nullptr;
+    std::vector<ggml_cgraph *>           comm_subgraphs;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -1984,6 +1988,9 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_graph_compute = (ggml_backend_comm_graph_compute_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_graph_compute_subgraphs");
         }
     }
 
@@ -2604,6 +2611,21 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
+
+    if (backend_ctx->comm_ctx && backend_ctx->comm_graph_compute != nullptr &&
+            n_backends > 1 && backend_ctx->n_subgraphs > 1) {
+        const size_t n_sg = backend_ctx->n_subgraphs;
+        backend_ctx->comm_subgraphs.resize(n_backends * n_sg);
+        for (size_t j = 0; j < n_backends; j++) {
+            auto & bcj = backend_ctx->backend_configs[j];
+            for (size_t i = 0; i < n_sg; i++) {
+                backend_ctx->comm_subgraphs[j * n_sg + i] = bcj.cgraphs[i].cgraph_main;
+            }
+        }
+        if (backend_ctx->comm_graph_compute(backend_ctx->comm_ctx, backend_ctx->comm_subgraphs.data(), n_sg)) {
+            return GGML_STATUS_SUCCESS;
+        }
+    }
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         for (size_t j = 0; j < n_backends; j++) {

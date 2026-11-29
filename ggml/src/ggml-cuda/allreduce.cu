@@ -6,10 +6,16 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 // ---------------------------------------------------------------------------
 // AllReduce for tensor-parallel inference across two GPUs (CUDA or
@@ -141,6 +147,10 @@ static __device__ __forceinline__ void ggml_cuda_ar_pascal_barrier(
         const uint32_t * peer_arr;
         if constexpr (N == 2) {
             peer_arr = (tid == 0) ? arr_ptrs.ptr[0] : arr_ptrs.ptr[1];
+        } else if constexpr (N == 3) {
+            peer_arr = (tid == 0) ? arr_ptrs.ptr[0]
+                     : (tid == 1) ? arr_ptrs.ptr[1]
+                                  : arr_ptrs.ptr[2];
         } else {
             peer_arr = (tid == 0) ? arr_ptrs.ptr[0]
                      : (tid == 1) ? arr_ptrs.ptr[1]
@@ -204,6 +214,18 @@ static constexpr size_t GGML_CUDA_AR_PASCAL_HIER_SLICE   = 4 * 1024 * 1024; // 4
 //  * Deterministic rank-order sum 0 + 1 + ... + (N-1) guarantees 100% bit-
 //    identical FP32 results across every GPU.
 // ---------------------------------------------------------------------------
+static constexpr uint32_t GGML_CUDA_AR_PASCAL_GRAPH_STRIDE = 2048u;
+
+static __global__ void ggml_cuda_ar_pascal_inc_epoch_kernel(uint32_t * d_epoch) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        uint32_t e = *d_epoch + 1u;
+        if (e == 0u) {
+            e = 1u;
+        }
+        *d_epoch = e;
+    }
+}
+
 template <int N>
 static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_f32_kernel(
         float * __restrict__               data,
@@ -214,8 +236,10 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_f32_ke
         int                                count,
         int                                my_rank,
         int                                my_active,
-        uint32_t                           token) {
+        uint32_t                           token,
+        const uint32_t *                   d_epoch = nullptr) {
     constexpr int ARR_STEP = static_cast<int>(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(uint32_t));
+    const uint32_t eff_tok = d_epoch ? ((*d_epoch) * GGML_CUDA_AR_PASCAL_GRAPH_STRIDE + token) : token;
     const int tid       = threadIdx.x;
     const int nt        = blockDim.x;
     const int bid       = blockIdx.x;
@@ -249,7 +273,7 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_f32_ke
     __threadfence_system();
     __syncthreads();
 
-    ggml_cuda_ar_pascal_barrier<N>(my_arr, arr_ptrs, tid, bid * ARR_STEP, my_rank, token);
+    ggml_cuda_ar_pascal_barrier<N>(my_arr, arr_ptrs, tid, bid * ARR_STEP, my_rank, eff_tok);
 
     __syncthreads();
     __threadfence_system();
@@ -313,8 +337,10 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_bf16wi
         int                                count,
         int                                my_rank,
         int                                my_active,
-        uint32_t                           token) {
+        uint32_t                           token,
+        const uint32_t *                   d_epoch = nullptr) {
     constexpr int ARR_STEP = static_cast<int>(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(uint32_t));
+    const uint32_t eff_tok = d_epoch ? ((*d_epoch) * GGML_CUDA_AR_PASCAL_GRAPH_STRIDE + token) : token;
     const int tid       = threadIdx.x;
     const int nt        = blockDim.x;
     const int bid       = blockIdx.x;
@@ -323,24 +349,44 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_bf16wi
     const int count_vec = count >> 3; // 8 floats <-> 16 bytes (uint4) of BF16
     const int tail      = count_vec << 3;
 
-    float4 * data4    = reinterpret_cast<float4 *>(data);
-    uint4 *  my_host4 = reinterpret_cast<uint4 *>(my_host);
+    float4 *   data4    = reinterpret_cast<float4 *>(data);
+    uint4 *    my_host4 = reinterpret_cast<uint4 *>(my_host);
+    const bool single   = (count_vec <= gnt);
 
-    for (int i = gtid; i < count_vec; i += gnt) {
-        uint4 pack = make_uint4(0u, 0u, 0u, 0u);
-        if (my_active) {
-            const float4 a = data4[2 * i];
-            const float4 b = data4[2 * i + 1];
-            pack.x = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.x)) |
-                    (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.y)) << 16);
-            pack.y = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.z)) |
-                    (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.w)) << 16);
-            pack.z = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.x)) |
-                    (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.y)) << 16);
-            pack.w = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.z)) |
-                    (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.w)) << 16);
+    uint4 saved_pk = make_uint4(0u, 0u, 0u, 0u);
+    if (single) {
+        if (gtid < count_vec) {
+            if (my_active) {
+                const float4 a = data4[2 * gtid];
+                const float4 b = data4[2 * gtid + 1];
+                saved_pk.x = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.x)) |
+                            (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.y)) << 16);
+                saved_pk.y = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.z)) |
+                            (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.w)) << 16);
+                saved_pk.z = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.x)) |
+                            (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.y)) << 16);
+                saved_pk.w = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.z)) |
+                            (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.w)) << 16);
+            }
+            my_host4[gtid] = saved_pk;
         }
-        my_host4[i] = pack;
+    } else {
+        for (int i = gtid; i < count_vec; i += gnt) {
+            uint4 pack = make_uint4(0u, 0u, 0u, 0u);
+            if (my_active) {
+                const float4 a = data4[2 * i];
+                const float4 b = data4[2 * i + 1];
+                pack.x = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.x)) |
+                        (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.y)) << 16);
+                pack.y = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.z)) |
+                        (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.w)) << 16);
+                pack.z = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.x)) |
+                        (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.y)) << 16);
+                pack.w = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.z)) |
+                        (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.w)) << 16);
+            }
+            my_host4[i] = pack;
+        }
     }
     if (bid == 0 && tid < count - tail) {
         my_host[tail + tid] = my_active ? ggml_cuda_ar_f32_to_bf16_bits(data[tail + tid]) : 0u;
@@ -349,46 +395,69 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_bf16wi
     __threadfence_system();
     __syncthreads();
 
-    ggml_cuda_ar_pascal_barrier<N>(my_arr, arr_ptrs, tid, bid * ARR_STEP, my_rank, token);
+    ggml_cuda_ar_pascal_barrier<N>(my_arr, arr_ptrs, tid, bid * ARR_STEP, my_rank, eff_tok);
 
     __syncthreads();
     __threadfence_system();
 
-    for (int i = gtid; i < count_vec; i += gnt) {
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-        #pragma unroll
-        for (int r = 0; r < N; ++r) {
-            uint4 pack;
-            if (r == my_rank) {
-                if (my_active) {
-                    const float4 a = data4[2 * i];
-                    const float4 b = data4[2 * i + 1];
-                    pack.x = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.x)) |
-                            (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.y)) << 16);
-                    pack.y = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.z)) |
-                            (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.w)) << 16);
-                    pack.z = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.x)) |
-                            (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.y)) << 16);
-                    pack.w = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.z)) |
-                            (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.w)) << 16);
-                } else {
-                    pack = make_uint4(0u, 0u, 0u, 0u);
-                }
-            } else {
-                pack = ggml_cuda_ar_ld_cv_u4(reinterpret_cast<const uint4 *>(host_ptrs.ptr[r]) + i);
+    if (single) {
+        if (gtid < count_vec) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < N; ++r) {
+                const uint4 pack = (r == my_rank)
+                    ? saved_pk
+                    : ggml_cuda_ar_ld_cv_u4(reinterpret_cast<const uint4 *>(host_ptrs.ptr[r]) + gtid);
+                s0 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.x));
+                s1 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.x >> 16));
+                s2 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.y));
+                s3 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.y >> 16));
+                s4 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.z));
+                s5 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.z >> 16));
+                s6 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.w));
+                s7 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.w >> 16));
             }
-            s0 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.x));
-            s1 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.x >> 16));
-            s2 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.y));
-            s3 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.y >> 16));
-            s4 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.z));
-            s5 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.z >> 16));
-            s6 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.w));
-            s7 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.w >> 16));
+            data4[2 * gtid]     = make_float4(s0, s1, s2, s3);
+            data4[2 * gtid + 1] = make_float4(s4, s5, s6, s7);
         }
-        data4[2 * i]     = make_float4(s0, s1, s2, s3);
-        data4[2 * i + 1] = make_float4(s4, s5, s6, s7);
+    } else {
+        for (int i = gtid; i < count_vec; i += gnt) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < N; ++r) {
+                uint4 pack;
+                if (r == my_rank) {
+                    if (my_active) {
+                        const float4 a = data4[2 * i];
+                        const float4 b = data4[2 * i + 1];
+                        pack.x = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.x)) |
+                                (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.y)) << 16);
+                        pack.y = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.z)) |
+                                (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(a.w)) << 16);
+                        pack.z = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.x)) |
+                                (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.y)) << 16);
+                        pack.w = static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.z)) |
+                                (static_cast<uint32_t>(ggml_cuda_ar_f32_to_bf16_bits(b.w)) << 16);
+                    } else {
+                        pack = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                } else {
+                    pack = ggml_cuda_ar_ld_cv_u4(reinterpret_cast<const uint4 *>(host_ptrs.ptr[r]) + i);
+                }
+                s0 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.x));
+                s1 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.x >> 16));
+                s2 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.y));
+                s3 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.y >> 16));
+                s4 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.z));
+                s5 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.z >> 16));
+                s6 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.w));
+                s7 += ggml_cuda_ar_bf16_bits_to_f32(static_cast<uint16_t>(pack.w >> 16));
+            }
+            data4[2 * i]     = make_float4(s0, s1, s2, s3);
+            data4[2 * i + 1] = make_float4(s4, s5, s6, s7);
+        }
     }
     if (bid == 0 && tid < count - tail) {
         float s = 0.0f;
@@ -416,8 +485,10 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_16_ker
         int                                count,
         int                                my_rank,
         int                                my_active,
-        uint32_t                           token) {
+        uint32_t                           token,
+        const uint32_t *                   d_epoch = nullptr) {
     constexpr int ARR_STEP = static_cast<int>(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(uint32_t));
+    const uint32_t eff_tok = d_epoch ? ((*d_epoch) * GGML_CUDA_AR_PASCAL_GRAPH_STRIDE + token) : token;
     const int tid       = threadIdx.x;
     const int nt        = blockDim.x;
     const int bid       = blockIdx.x;
@@ -439,7 +510,7 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_16_ker
     __threadfence_system();
     __syncthreads();
 
-    ggml_cuda_ar_pascal_barrier<N>(my_arr, arr_ptrs, tid, bid * ARR_STEP, my_rank, token);
+    ggml_cuda_ar_pascal_barrier<N>(my_arr, arr_ptrs, tid, bid * ARR_STEP, my_rank, eff_tok);
 
     __syncthreads();
     __threadfence_system();
@@ -495,8 +566,10 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_scalar
         int                                count,
         int                                my_rank,
         int                                my_active,
-        uint32_t                           token) {
+        uint32_t                           token,
+        const uint32_t *                   d_epoch = nullptr) {
     constexpr int ARR_STEP = static_cast<int>(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(uint32_t));
+    const uint32_t eff_tok = d_epoch ? ((*d_epoch) * GGML_CUDA_AR_PASCAL_GRAPH_STRIDE + token) : token;
     const int tid  = threadIdx.x;
     const int nt   = blockDim.x;
     const int bid  = blockIdx.x;
@@ -510,7 +583,7 @@ static __global__ __launch_bounds__(256, 2) void ggml_cuda_ar_pascal_ddio_scalar
     __threadfence_system();
     __syncthreads();
 
-    ggml_cuda_ar_pascal_barrier<N>(my_arr, arr_ptrs, tid, bid * ARR_STEP, my_rank, token);
+    ggml_cuda_ar_pascal_barrier<N>(my_arr, arr_ptrs, tid, bid * ARR_STEP, my_rank, eff_tok);
 
     __syncthreads();
     __threadfence_system();
@@ -1044,7 +1117,56 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() / ggml_cuda_ar_pascal_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+
+    // Dedicated arrival ring + per-GPU device epoch counter for Monolithic Multi-GPU
+    // CUDA Graph capture (keeps graph replay tokens isolated from eager AllReduce calls).
+    ggml_cuda_ar_host_mapping graph_arrival;
+    uint32_t *                d_epoch[GGML_CUDA_MAX_DEVICES];
 };
+
+// Best-effort Linux NUMA bind: pin a GPU's DDIO staging buffer onto that GPU's local
+// PCIe root-complex NUMA socket so DDIO writes never traverse inter-socket links.
+static void ggml_cuda_ar_numa_bind_for_device(void * ptr, size_t bytes, int device) {
+#if defined(__linux__) && defined(SYS_mbind)
+    if (!ptr || bytes == 0) {
+        return;
+    }
+    const int phys = ggml_cuda_info().devices[device].physical_device;
+    char bdf[32] = {};
+    if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), phys) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    for (char * c = bdf; *c; ++c) {
+        *c = (char) std::tolower((unsigned char) *c);
+    }
+    char path[96] = {};
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/numa_node", bdf);
+    FILE * f = fopen(path, "r");
+    if (!f) {
+        return;
+    }
+    int node = -1;
+    if (fscanf(f, "%d", &node) != 1) {
+        node = -1;
+    }
+    fclose(f);
+    if (node < 0 || node >= 64) {
+        return;
+    }
+    const unsigned long nodemask = 1UL << node;
+    // MPOL_BIND = 2, MPOL_MF_MOVE = 2
+    (void) syscall(SYS_mbind, ptr, bytes, 2, &nodemask, 64UL, 2U);
+#else
+    GGML_UNUSED_VARS(ptr, bytes, device);
+#endif
+}
+
+static uint32_t * ggml_cuda_ar_pascal_graph_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
+    const size_t offset = ((size_t) slot * p->n_devices + rank) *
+                          GGML_CUDA_AR_PASCAL_MAX_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    return reinterpret_cast<uint32_t *>(p->graph_arrival.dev + offset);
+}
 
 // Base pointer for the (slot, rank) per-block token block.  The kernel adds
 // blockIdx.x * (ARRIVAL_STRIDE/sizeof(int)) internally to land on its own slot.
@@ -1143,14 +1265,14 @@ static void ggml_cuda_ar_wait_for_compute(
 
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 
-    if (n_devices != 2 && n_devices != 4) {
-        GGML_LOG_DEBUG("%s: internal AllReduce supports n_devices=2 or 4 (got %zu); "
+    if (n_devices != 2 && n_devices != 3 && n_devices != 4) {
+        GGML_LOG_DEBUG("%s: internal AllReduce supports n_devices=2, 3, or 4 (got %zu); "
                        "falling back\n", __func__, n_devices);
         return nullptr;
     }
 
     // Detect Pascal (sm_60 / sm_61) multi-GPU configuration with distinct physical GPUs.
-    // Supports both 2-GPU and 4-GPU setups (with or without intra-socket P2P pairs).
+    // Supports 2-GPU, 3-GPU, and 4-GPU setups (with or without intra-socket P2P pairs).
     bool pascal_fast = true;
     for (size_t i = 0; i < n_devices && pascal_fast; ++i) {
         const int cc = ggml_cuda_info().devices[devices[i]].cc;
@@ -1336,7 +1458,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
     memset(p->arrival.host, 0, arrival_bytes);
 
-    // Per-device pinned staging buffers.
+    // Per-device pinned staging buffers (bound to each GPU's local PCIe NUMA socket on Linux).
     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
     const size_t pool_depth = p->pascal ? GGML_CUDA_AR_PASCAL_POOL_SIZE : GGML_CUDA_AR_POOL_SIZE;
     const size_t host_buf_total = pool_depth * p->buf_bytes;
@@ -1346,6 +1468,32 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                            __func__, host_buf_total);
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
+        }
+        ggml_cuda_ar_numa_bind_for_device(p->host_buf[i].host, host_buf_total, p->devices[i]);
+    }
+
+    // Dedicated arrival ring + device-side epoch counters for Monolithic Multi-GPU CUDA Graph AllReduce.
+    if (p->pascal) {
+        const size_t graph_arrival_bytes = (size_t) GGML_CUDA_AR_PASCAL_POOL_SIZE * n_devices *
+            GGML_CUDA_AR_PASCAL_MAX_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+        if (p->graph_arrival.alloc(graph_arrival_bytes) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: alloc for graph arrival ring failed (%zu bytes)\n",
+                           __func__, graph_arrival_bytes);
+            ggml_cuda_ar_pipeline_free(p);
+            return nullptr;
+        }
+        memset(p->graph_arrival.host, 0, graph_arrival_bytes);
+        for (size_t i = 0; i < n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (cudaMalloc(reinterpret_cast<void **>(&p->d_epoch[i]), sizeof(uint32_t)) != cudaSuccess ||
+                cudaMemsetAsync(p->d_epoch[i], 0, sizeof(uint32_t), p->streams[i]) != cudaSuccess) {
+                GGML_LOG_ERROR("%s: alloc for d_epoch failed on device %d\n", __func__, p->devices[i]);
+                ggml_cuda_ar_pipeline_free(p);
+                return nullptr;
+            }
+            // Eagerly warm up inc_epoch kernel before any lazy-loaded graph replay, then reset to 0.
+            ggml_cuda_ar_pascal_inc_epoch_kernel<<<1, 1, 0, p->streams[i]>>>(p->d_epoch[i]);
+            CUDA_CHECK(cudaMemsetAsync(p->d_epoch[i], 0, sizeof(uint32_t), p->streams[i]));
         }
     }
 
@@ -1377,6 +1525,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                 ggml_cuda_ar_pipeline_free(p);
                 return nullptr;
             }
+            ggml_cuda_ar_numa_bind_for_device(p->host_large[i].host, p->copy_bytes, p->devices[i]);
         }
     }
 
@@ -1472,184 +1621,97 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             return nullptr;
         }
 
-        // Phase 1: warm up and verify DDIO kernels (F32, BF16-wire, F16, BF16, and scalar fallback).
-        auto launch_ddio_warmups = [&]() -> bool {
+        // Phase 1: warm up and verify DDIO kernels (F32, BF16-wire, F16, BF16, and scalar fallback) for N=2, 3, or 4.
+        auto launch_ddio_warmups_n = [&](auto n_tag) -> bool {
+            constexpr int N = decltype(n_tag)::value;
             if (!init_dummy_f32()) {
                 return false;
             }
             int slot = 0;
             uint32_t tok = ggml_cuda_ar_pascal_next_token(p, slot);
-            if (n_devices == 2) {
-                ggml_cuda_ar_ptr_pack<2, float> h_f32;
-                ggml_cuda_ar_ptr_pack<2, uint16_t> h_bf16;
-                ggml_cuda_ar_ptr_pack<2, half> h_f16;
-                ggml_cuda_ar_ptr_pack<2, nv_bfloat16> h_nb16;
-                ggml_cuda_ar_ptr_pack<2, uint32_t> arr;
-                for (int r = 0; r < 2; ++r) {
-                    uint8_t * hb = p->host_buf[r].dev + (size_t) slot * p->buf_bytes;
-                    h_f32.ptr[r] = reinterpret_cast<float *>(hb);
-                    arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 2; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_f32_kernel<2><<<1, 256, 0, p->streams[r]>>>(
-                        dummy[r], h_f32.ptr[r], h_f32, arr.ptr[r], arr, PROBE_N, r, 1, tok);
-                }
-                if (!sync_and_verify_f32("DDIO F32")) {
-                    return false;
-                }
-                if (!init_dummy_f32()) {
-                    return false;
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 2; ++r) {
-                    h_bf16.ptr[r] = reinterpret_cast<uint16_t *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 2; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_bf16wire_kernel<2><<<1, 256, 0, p->streams[r]>>>(
-                        dummy[r], h_bf16.ptr[r], h_bf16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
-                }
-                if (!sync_and_verify_f32("DDIO BF16-wire")) {
-                    return false;
-                }
-                // Warm up scalar misaligned F32, F16, and BF16 kernels.
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 2; ++r) {
-                    h_f32.ptr[r] = reinterpret_cast<float *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 2; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_scalar_kernel<2, float><<<1, 256, 0, p->streams[r]>>>(
-                        dummy[r] + 1, h_f32.ptr[r], h_f32, arr.ptr[r], arr, 7, r, 1, tok);
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 2; ++r) {
-                    h_f16.ptr[r] = reinterpret_cast<half *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 2; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_16_kernel<2, half><<<1, 256, 0, p->streams[r]>>>(
-                        reinterpret_cast<half *>(dummy[r]), h_f16.ptr[r], h_f16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 2; ++r) {
-                    h_f16.ptr[r] = reinterpret_cast<half *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 2; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_scalar_kernel<2, half><<<1, 256, 0, p->streams[r]>>>(
-                        reinterpret_cast<half *>(dummy[r]) + 1, h_f16.ptr[r], h_f16, arr.ptr[r], arr, 7, r, 1, tok);
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 2; ++r) {
-                    h_nb16.ptr[r] = reinterpret_cast<nv_bfloat16 *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 2; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_16_kernel<2, nv_bfloat16><<<1, 256, 0, p->streams[r]>>>(
-                        reinterpret_cast<nv_bfloat16 *>(dummy[r]), h_nb16.ptr[r], h_nb16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 2; ++r) {
-                    h_nb16.ptr[r] = reinterpret_cast<nv_bfloat16 *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 2; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_scalar_kernel<2, nv_bfloat16><<<1, 256, 0, p->streams[r]>>>(
-                        reinterpret_cast<nv_bfloat16 *>(dummy[r]) + 1, h_nb16.ptr[r], h_nb16, arr.ptr[r], arr, 7, r, 1, tok);
-                }
-            } else {
-                ggml_cuda_ar_ptr_pack<4, float> h_f32;
-                ggml_cuda_ar_ptr_pack<4, uint16_t> h_bf16;
-                ggml_cuda_ar_ptr_pack<4, half> h_f16;
-                ggml_cuda_ar_ptr_pack<4, nv_bfloat16> h_nb16;
-                ggml_cuda_ar_ptr_pack<4, uint32_t> arr;
-                for (int r = 0; r < 4; ++r) {
-                    uint8_t * hb = p->host_buf[r].dev + (size_t) slot * p->buf_bytes;
-                    h_f32.ptr[r] = reinterpret_cast<float *>(hb);
-                    arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 4; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_f32_kernel<4><<<1, 256, 0, p->streams[r]>>>(
-                        dummy[r], h_f32.ptr[r], h_f32, arr.ptr[r], arr, PROBE_N, r, 1, tok);
-                }
-                if (!sync_and_verify_f32("DDIO F32")) {
-                    return false;
-                }
-                if (!init_dummy_f32()) {
-                    return false;
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 4; ++r) {
-                    h_bf16.ptr[r] = reinterpret_cast<uint16_t *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 4; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_bf16wire_kernel<4><<<1, 256, 0, p->streams[r]>>>(
-                        dummy[r], h_bf16.ptr[r], h_bf16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
-                }
-                if (!sync_and_verify_f32("DDIO BF16-wire")) {
-                    return false;
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 4; ++r) {
-                    h_f32.ptr[r] = reinterpret_cast<float *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 4; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_scalar_kernel<4, float><<<1, 256, 0, p->streams[r]>>>(
-                        dummy[r] + 1, h_f32.ptr[r], h_f32, arr.ptr[r], arr, 7, r, 1, tok);
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 4; ++r) {
-                    h_f16.ptr[r] = reinterpret_cast<half *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 4; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_16_kernel<4, half><<<1, 256, 0, p->streams[r]>>>(
-                        reinterpret_cast<half *>(dummy[r]), h_f16.ptr[r], h_f16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 4; ++r) {
-                    h_f16.ptr[r] = reinterpret_cast<half *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 4; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_scalar_kernel<4, half><<<1, 256, 0, p->streams[r]>>>(
-                        reinterpret_cast<half *>(dummy[r]) + 1, h_f16.ptr[r], h_f16, arr.ptr[r], arr, 7, r, 1, tok);
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 4; ++r) {
-                    h_nb16.ptr[r] = reinterpret_cast<nv_bfloat16 *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 4; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_16_kernel<4, nv_bfloat16><<<1, 256, 0, p->streams[r]>>>(
-                        reinterpret_cast<nv_bfloat16 *>(dummy[r]), h_nb16.ptr[r], h_nb16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
-                }
-                tok = ggml_cuda_ar_pascal_next_token(p, slot);
-                for (int r = 0; r < 4; ++r) {
-                    h_nb16.ptr[r] = reinterpret_cast<nv_bfloat16 *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
-                    arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
-                }
-                for (int r = 0; r < 4; ++r) {
-                    ggml_cuda_set_device(p->devices[r]);
-                    ggml_cuda_ar_pascal_ddio_scalar_kernel<4, nv_bfloat16><<<1, 256, 0, p->streams[r]>>>(
-                        reinterpret_cast<nv_bfloat16 *>(dummy[r]) + 1, h_nb16.ptr[r], h_nb16, arr.ptr[r], arr, 7, r, 1, tok);
-                }
+            ggml_cuda_ar_ptr_pack<N, float> h_f32;
+            ggml_cuda_ar_ptr_pack<N, uint16_t> h_bf16;
+            ggml_cuda_ar_ptr_pack<N, half> h_f16;
+            ggml_cuda_ar_ptr_pack<N, nv_bfloat16> h_nb16;
+            ggml_cuda_ar_ptr_pack<N, uint32_t> arr;
+            for (int r = 0; r < N; ++r) {
+                uint8_t * hb = p->host_buf[r].dev + (size_t) slot * p->buf_bytes;
+                h_f32.ptr[r] = reinterpret_cast<float *>(hb);
+                arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
+            }
+            for (int r = 0; r < N; ++r) {
+                ggml_cuda_set_device(p->devices[r]);
+                ggml_cuda_ar_pascal_ddio_f32_kernel<N><<<1, 256, 0, p->streams[r]>>>(
+                    dummy[r], h_f32.ptr[r], h_f32, arr.ptr[r], arr, PROBE_N, r, 1, tok);
+            }
+            if (!sync_and_verify_f32("DDIO F32")) {
+                return false;
+            }
+            if (!init_dummy_f32()) {
+                return false;
+            }
+            tok = ggml_cuda_ar_pascal_next_token(p, slot);
+            for (int r = 0; r < N; ++r) {
+                h_bf16.ptr[r] = reinterpret_cast<uint16_t *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+                arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
+            }
+            for (int r = 0; r < N; ++r) {
+                ggml_cuda_set_device(p->devices[r]);
+                ggml_cuda_ar_pascal_ddio_bf16wire_kernel<N><<<1, 256, 0, p->streams[r]>>>(
+                    dummy[r], h_bf16.ptr[r], h_bf16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
+            }
+            if (!sync_and_verify_f32("DDIO BF16-wire")) {
+                return false;
+            }
+            tok = ggml_cuda_ar_pascal_next_token(p, slot);
+            for (int r = 0; r < N; ++r) {
+                h_f32.ptr[r] = reinterpret_cast<float *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+                arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
+            }
+            for (int r = 0; r < N; ++r) {
+                ggml_cuda_set_device(p->devices[r]);
+                ggml_cuda_ar_pascal_ddio_scalar_kernel<N, float><<<1, 256, 0, p->streams[r]>>>(
+                    dummy[r] + 1, h_f32.ptr[r], h_f32, arr.ptr[r], arr, 7, r, 1, tok);
+            }
+            tok = ggml_cuda_ar_pascal_next_token(p, slot);
+            for (int r = 0; r < N; ++r) {
+                h_f16.ptr[r] = reinterpret_cast<half *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+                arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
+            }
+            for (int r = 0; r < N; ++r) {
+                ggml_cuda_set_device(p->devices[r]);
+                ggml_cuda_ar_pascal_ddio_16_kernel<N, half><<<1, 256, 0, p->streams[r]>>>(
+                    reinterpret_cast<half *>(dummy[r]), h_f16.ptr[r], h_f16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
+            }
+            tok = ggml_cuda_ar_pascal_next_token(p, slot);
+            for (int r = 0; r < N; ++r) {
+                h_f16.ptr[r] = reinterpret_cast<half *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+                arr.ptr[r]   = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
+            }
+            for (int r = 0; r < N; ++r) {
+                ggml_cuda_set_device(p->devices[r]);
+                ggml_cuda_ar_pascal_ddio_scalar_kernel<N, half><<<1, 256, 0, p->streams[r]>>>(
+                    reinterpret_cast<half *>(dummy[r]) + 1, h_f16.ptr[r], h_f16, arr.ptr[r], arr, 7, r, 1, tok);
+            }
+            tok = ggml_cuda_ar_pascal_next_token(p, slot);
+            for (int r = 0; r < N; ++r) {
+                h_nb16.ptr[r] = reinterpret_cast<nv_bfloat16 *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+                arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
+            }
+            for (int r = 0; r < N; ++r) {
+                ggml_cuda_set_device(p->devices[r]);
+                ggml_cuda_ar_pascal_ddio_16_kernel<N, nv_bfloat16><<<1, 256, 0, p->streams[r]>>>(
+                    reinterpret_cast<nv_bfloat16 *>(dummy[r]), h_nb16.ptr[r], h_nb16, arr.ptr[r], arr, PROBE_N, r, 1, tok);
+            }
+            tok = ggml_cuda_ar_pascal_next_token(p, slot);
+            for (int r = 0; r < N; ++r) {
+                h_nb16.ptr[r] = reinterpret_cast<nv_bfloat16 *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+                arr.ptr[r]    = ggml_cuda_ar_pascal_arrival_ptr(p, slot, r, 0);
+            }
+            for (int r = 0; r < N; ++r) {
+                ggml_cuda_set_device(p->devices[r]);
+                ggml_cuda_ar_pascal_ddio_scalar_kernel<N, nv_bfloat16><<<1, 256, 0, p->streams[r]>>>(
+                    reinterpret_cast<nv_bfloat16 *>(dummy[r]) + 1, h_nb16.ptr[r], h_nb16, arr.ptr[r], arr, 7, r, 1, tok);
             }
             for (size_t i = 0; i < n_devices; ++i) {
                 ggml_cuda_set_device(p->devices[i]);
@@ -1665,6 +1727,15 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                 }
             }
             return true;
+        };
+        auto launch_ddio_warmups = [&]() -> bool {
+            if (n_devices == 2) {
+                return launch_ddio_warmups_n(std::integral_constant<int, 2>{});
+            }
+            if (n_devices == 3) {
+                return launch_ddio_warmups_n(std::integral_constant<int, 3>{});
+            }
+            return launch_ddio_warmups_n(std::integral_constant<int, 4>{});
         };
 
         if (!launch_ddio_warmups()) {
@@ -1759,6 +1830,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaFree(p->dev_tmp[i]));
         }
+        if (p->d_epoch[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->d_epoch[i]));
+        }
         ggml_cuda_set_device(p->devices[i]);
         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
             if (p->ev_pool[i][s].app) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].app)); }
@@ -1782,6 +1857,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
     }
     p->arrival.free();
+    p->graph_arrival.free();
     delete p;
 }
 
@@ -2125,7 +2201,7 @@ bool ggml_cuda_ar_allreduce(
     GGML_ASSERT(p != nullptr);
 
     const int n = p->n_devices;
-    GGML_ASSERT(n == 2 || (p->pascal && n == 4));
+    GGML_ASSERT(n == 2 || (p->pascal && (n == 3 || n == 4)));
 
     const ggml_type input_type = tensors[0]->type;
     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
@@ -2146,6 +2222,9 @@ bool ggml_cuda_ar_allreduce(
         }
         if (n == 2) {
             return ggml_cuda_ar_pascal_dispatch_n<2>(p, backends, tensors, input_type, ne, input_nbytes, compute_flag);
+        }
+        if (n == 3) {
+            return ggml_cuda_ar_pascal_dispatch_n<3>(p, backends, tensors, input_type, ne, input_nbytes, compute_flag);
         }
         return ggml_cuda_ar_pascal_dispatch_n<4>(p, backends, tensors, input_type, ne, input_nbytes, compute_flag);
     }
@@ -2340,6 +2419,142 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
+bool ggml_cuda_ar_pascal_graph_supported(const ggml_cuda_ar_pipeline * p) {
+    return p != nullptr && p->pascal && (p->n_devices == 2 || p->n_devices == 3 || p->n_devices == 4) &&
+           p->graph_arrival.dev != nullptr;
+}
+
+bool ggml_cuda_ar_pascal_graph_tensor_ok(const ggml_cuda_ar_pipeline * p, const ggml_tensor * t) {
+    if (!ggml_cuda_ar_pascal_graph_supported(p) || t == nullptr) {
+        return false;
+    }
+    const ggml_type type = t->type;
+    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(t);
+    if (ne <= 0 || ne > std::numeric_limits<int>::max() || !ggml_is_contiguously_allocated(t)) {
+        return false;
+    }
+    const size_t input_nbytes = ggml_nbytes(t);
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(t->data) & 15u) == 0;
+    const bool use_bf16_wire = aligned16 && (type == GGML_TYPE_F32) &&
+                               (p->pascal_bf16_threshold > 0) && (input_nbytes >= p->pascal_bf16_threshold);
+    const size_t wire_nbytes = use_bf16_wire ? ((size_t) ne * sizeof(uint16_t)) : input_nbytes;
+    return wire_nbytes <= p->buf_bytes;
+}
+
+void ggml_cuda_ar_pascal_graph_begin_rank(ggml_cuda_ar_pipeline * p, int rank, cudaStream_t stream) {
+    GGML_ASSERT(ggml_cuda_ar_pascal_graph_supported(p) && rank >= 0 && rank < p->n_devices);
+    ggml_cuda_set_device(p->devices[rank]);
+    ggml_cuda_ar_pascal_inc_epoch_kernel<<<1, 1, 0, stream>>>(p->d_epoch[rank]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int N>
+static bool ggml_cuda_ar_pascal_graph_step_rank_n(
+        ggml_cuda_ar_pipeline * p,
+        int                     rank,
+        int                     step_idx,
+        cudaStream_t            stream,
+        ggml_tensor           * tensor) {
+    if (step_idx < 0 || (uint32_t) (step_idx + 1) >= GGML_CUDA_AR_PASCAL_GRAPH_STRIDE) {
+        return false;
+    }
+    const ggml_type input_type = tensor->type;
+    const int       count      = static_cast<int>(ggml_nelements(tensor));
+    const size_t    input_nbytes = ggml_nbytes(tensor);
+    const bool      aligned16  = (reinterpret_cast<uintptr_t>(tensor->data) & 15u) == 0;
+    const bool      use_bf16_wire = aligned16 && (input_type == GGML_TYPE_F32) &&
+                                    (p->pascal_bf16_threshold > 0) && (input_nbytes >= p->pascal_bf16_threshold);
+    const size_t    wire_bytes = use_bf16_wire ? ((size_t) count * sizeof(uint16_t)) : input_nbytes;
+    if (wire_bytes > p->buf_bytes) {
+        return false;
+    }
+
+    const int      slot      = step_idx & (GGML_CUDA_AR_PASCAL_POOL_SIZE - 1);
+    const int      nb        = ggml_cuda_ar_pascal_choose_blocks(p, wire_bytes);
+    const uint32_t tok_off   = static_cast<uint32_t>(step_idx + 1);
+    const int      my_active = (tensor->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 ? 1 : 0;
+
+    ggml_cuda_ar_ptr_pack<N, uint32_t> arr;
+    for (int r = 0; r < N; ++r) {
+        arr.ptr[r] = ggml_cuda_ar_pascal_graph_arrival_ptr(p, slot, r);
+    }
+
+    ggml_cuda_set_device(p->devices[rank]);
+    const uint32_t * d_epoch = p->d_epoch[rank];
+
+    if (input_type == GGML_TYPE_F32 && !use_bf16_wire) {
+        ggml_cuda_ar_ptr_pack<N, float> h_ptrs;
+        for (int r = 0; r < N; ++r) {
+            h_ptrs.ptr[r] = reinterpret_cast<float *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+        }
+        float * data = static_cast<float *>(tensor->data);
+        if (aligned16) {
+            ggml_cuda_ar_pascal_ddio_f32_kernel<N><<<nb, 256, 0, stream>>>(
+                data, h_ptrs.ptr[rank], h_ptrs, arr.ptr[rank], arr, count, rank, my_active, tok_off, d_epoch);
+        } else {
+            ggml_cuda_ar_pascal_ddio_scalar_kernel<N, float><<<nb, 256, 0, stream>>>(
+                data, h_ptrs.ptr[rank], h_ptrs, arr.ptr[rank], arr, count, rank, my_active, tok_off, d_epoch);
+        }
+    } else if (input_type == GGML_TYPE_F32 && use_bf16_wire) {
+        ggml_cuda_ar_ptr_pack<N, uint16_t> h_ptrs;
+        for (int r = 0; r < N; ++r) {
+            h_ptrs.ptr[r] = reinterpret_cast<uint16_t *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+        }
+        float * data = static_cast<float *>(tensor->data);
+        ggml_cuda_ar_pascal_ddio_bf16wire_kernel<N><<<nb, 256, 0, stream>>>(
+            data, h_ptrs.ptr[rank], h_ptrs, arr.ptr[rank], arr, count, rank, my_active, tok_off, d_epoch);
+    } else if (input_type == GGML_TYPE_F16) {
+        ggml_cuda_ar_ptr_pack<N, half> h_ptrs;
+        for (int r = 0; r < N; ++r) {
+            h_ptrs.ptr[r] = reinterpret_cast<half *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+        }
+        half * data = static_cast<half *>(tensor->data);
+        if (aligned16) {
+            ggml_cuda_ar_pascal_ddio_16_kernel<N, half><<<nb, 256, 0, stream>>>(
+                data, h_ptrs.ptr[rank], h_ptrs, arr.ptr[rank], arr, count, rank, my_active, tok_off, d_epoch);
+        } else {
+            ggml_cuda_ar_pascal_ddio_scalar_kernel<N, half><<<nb, 256, 0, stream>>>(
+                data, h_ptrs.ptr[rank], h_ptrs, arr.ptr[rank], arr, count, rank, my_active, tok_off, d_epoch);
+        }
+    } else {
+        ggml_cuda_ar_ptr_pack<N, nv_bfloat16> h_ptrs;
+        for (int r = 0; r < N; ++r) {
+            h_ptrs.ptr[r] = reinterpret_cast<nv_bfloat16 *>(p->host_buf[r].dev + (size_t) slot * p->buf_bytes);
+        }
+        nv_bfloat16 * data = static_cast<nv_bfloat16 *>(tensor->data);
+        if (aligned16) {
+            ggml_cuda_ar_pascal_ddio_16_kernel<N, nv_bfloat16><<<nb, 256, 0, stream>>>(
+                data, h_ptrs.ptr[rank], h_ptrs, arr.ptr[rank], arr, count, rank, my_active, tok_off, d_epoch);
+        } else {
+            ggml_cuda_ar_pascal_ddio_scalar_kernel<N, nv_bfloat16><<<nb, 256, 0, stream>>>(
+                data, h_ptrs.ptr[rank], h_ptrs, arr.ptr[rank], arr, count, rank, my_active, tok_off, d_epoch);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_ar_pascal_graph_step_rank(
+        ggml_cuda_ar_pipeline * p,
+        int                     rank,
+        int                     step_idx,
+        cudaStream_t            stream,
+        ggml_tensor           * tensor) {
+    if (!ggml_cuda_ar_pascal_graph_supported(p) || rank < 0 || rank >= p->n_devices || tensor == nullptr) {
+        return false;
+    }
+    if (p->n_devices == 2) {
+        return ggml_cuda_ar_pascal_graph_step_rank_n<2>(p, rank, step_idx, stream, tensor);
+    }
+    if (p->n_devices == 3) {
+        return ggml_cuda_ar_pascal_graph_step_rank_n<3>(p, rank, step_idx, stream, tensor);
+    }
+    return ggml_cuda_ar_pascal_graph_step_rank_n<4>(p, rank, step_idx, stream, tensor);
+}
+
 #else // defined(GGML_USE_MUSA)
 
 // MUSA lacks the host-mapped pinned-memory APIs (cudaHostAllocPortable
@@ -2354,6 +2569,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t) {
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
 }
 bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
+    return false;
+}
+bool ggml_cuda_ar_pascal_graph_supported(const ggml_cuda_ar_pipeline *) {
+    return false;
+}
+bool ggml_cuda_ar_pascal_graph_tensor_ok(const ggml_cuda_ar_pipeline *, const ggml_tensor *) {
+    return false;
+}
+void ggml_cuda_ar_pascal_graph_begin_rank(ggml_cuda_ar_pipeline *, int, cudaStream_t) {
+}
+bool ggml_cuda_ar_pascal_graph_step_rank(ggml_cuda_ar_pipeline *, int, int, cudaStream_t, ggml_tensor *) {
     return false;
 }
 
