@@ -75,6 +75,8 @@ if [[ -z "$BUILD_DIR" ]]; then
         BUILD_DIR="${SCRIPT_DIR}/build-p100"
     elif [[ -x "${SCRIPT_DIR}/build-sm61/bin/llama-server" ]]; then
         BUILD_DIR="${SCRIPT_DIR}/build-sm61"
+    elif [[ -x "${SCRIPT_DIR}/bin/llama-server" ]]; then
+        BUILD_DIR="${SCRIPT_DIR}"
     else
         echo "Error: llama-server not found. Run ./install-pascal.sh first." >&2
         exit 1

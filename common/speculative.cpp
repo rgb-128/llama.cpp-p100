@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -3690,6 +3691,51 @@ common_speculative_init_result::common_speculative_init_result(
                                     params.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
+    // VRAM-aware single-GPU auto-pinning for separate 1-layer DRAFT_MTP models when target uses
+    // -sm tensor and --device-draft was not explicitly set: avoids 2 PCIe AllReduces/draft-step
+    // and unlocks GPU backend_sampling when the primary GPU has >= draft_size + 2 GiB free.
+    if (has_draft && spec_mtp && params.speculative.draft.devices.empty() &&
+            params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        const char * mtp_pin_env = getenv("LLAMA_MTP_SINGLE_GPU");
+        const bool mtp_pin = !mtp_pin_env || atoi(mtp_pin_env) != 0;
+        if (mtp_pin) {
+            ggml_backend_dev_t primary_dev = nullptr;
+            for (ggml_backend_dev_t d : params.devices) {
+                if (d != nullptr) {
+                    primary_dev = d;
+                    break;
+                }
+            }
+            if (primary_dev == nullptr) {
+                primary_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            }
+            if (primary_dev != nullptr) {
+                size_t free_vram = 0, total_vram = 0;
+                ggml_backend_dev_memory(primary_dev, &free_vram, &total_vram);
+                uint64_t draft_bytes = 0;
+                std::error_code ec;
+                for (const auto & p : params.speculative.draft.mparams.get_paths()) {
+                    const uint64_t sz = std::filesystem::file_size(p, ec);
+                    if (!ec) {
+                        draft_bytes += sz;
+                    }
+                }
+                constexpr uint64_t headroom = 2ULL << 30;
+                if (draft_bytes > 0 && free_vram > draft_bytes + headroom) {
+                    params.devices    = { primary_dev, nullptr };
+                    params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                    LOG_INF("%s: auto-pinned MTP draft (%.1f MiB) to %s (%.1f MiB free)\n",
+                            __func__, draft_bytes / (1024.0 * 1024.0),
+                            ggml_backend_dev_name(primary_dev), free_vram / (1024.0 * 1024.0));
+                } else {
+                    LOG_INF("%s: keeping MTP draft in tensor-parallel mode (draft %.1f MiB, %s free %.1f MiB)\n",
+                            __func__, draft_bytes / (1024.0 * 1024.0),
+                            ggml_backend_dev_name(primary_dev), free_vram / (1024.0 * 1024.0));
+                }
+            }
+        }
+    }
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
@@ -3822,9 +3868,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
-                // Optional O(1) lossless suffix front-end before MTP (LLAMA_SPEC_SUFFIX=1; opt-in for code/edit workloads).
+                // O(1) lossless suffix front-end before MTP (enabled by default; LLAMA_SPEC_SUFFIX=0 disables).
                 const char * suf_env = getenv("LLAMA_SPEC_SUFFIX");
-                const bool suf_on = suf_env && atoi(suf_env) != 0;
+                const bool suf_on = !suf_env || atoi(suf_env) != 0;
                 if (suf_on && impls.empty()) {
                     const char * min_env = getenv("LLAMA_SPEC_SUFFIX_MIN");
                     const int min_match = min_env ? std::max(3, atoi(min_env)) : 6;

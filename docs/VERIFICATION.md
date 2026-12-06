@@ -1,6 +1,6 @@
 # Verification, Accuracy Parity, Long-Context, and Peer Shootout Report
 
-All kernels and host optimizations in `llama.cpp-p100` (`p100-universal-2026`, `v2026.11-pascal-r4`) compile **100% from pure C++/CUDA source** (MIT, zero precompiled SASS/cubin blobs), run on **standard unmodified GGUF** files, and preserve target-model distribution without router bias overrides, expert pruning, top-K truncation, or silent KV quantization.
+All kernels and host optimizations in `llama.cpp-p100` (`p100-universal-2026`, `v2026.12-pascal-r5`) compile **100% from pure C++/CUDA source** (MIT, zero precompiled SASS/cubin blobs), run on **standard unmodified GGUF** files, and preserve target-model distribution without router bias overrides, expert pruning, top-K truncation, or silent KV quantization.
 
 Reproduce any gate below on your own hardware:
 - CUDA ops + multi-GPU collectives: `./scripts/verify-pascal.sh --build-dir build-p100 -m /path/to/model.gguf`
@@ -64,8 +64,9 @@ Measured with `python3 ./scripts/eval-pascal.py --mode needle --no-think --max-t
   - `RMS_NORM`: `121/121` PASS
   - `SSM_CONV`: `75/75` PASS
 - **Multi-GPU AllReduce parity:** Passes across **2x, 3x, and 4x** Tesla P100 (`BAR1-P2P` vs mapped-RAM DDIO vs butterfly `GGML_CUDA_ALLREDUCE=none`).
-- **Deterministic greedy speculative parity (`temp=0.0`, 4-prompt suite):**
-  - `Qwen3.8-Flash-Next 177B` 4x (`max_tokens=128`): plain decode, MTP `n_max=3`, `n_max=4`, `n_max=6` (`LLAMA_SPEC_PAD=0` and `=1`) all produced bit-exact identical output (`md5=4132c8a2f4`).
+- **Deterministic greedy speculative & `r5` parity (`temp=0.0`, 4-prompt suite):**
+  - `Qwen3.8-Flash-Next 177B` 4x (`max_tokens=128`): plain decode (`LLAMA_PLE_DIRECT=0` vs `=1`: `2/2` bit-exact identical MD5s `20a520d9bbe4` / `a91c3b2ef5ea`), MTP `n_max=3/4/6`, and `r4` vs `r5` (`56.3-56.9 tps` mean, `77.1 tps` peak edit) produce **4/4 bit-exact identical MD5s** (`0eeeb67dc7b9`, `77b5e2d26d14`, `6f5529b14a77`, `3ad3879380d9`).
+  - `Qwen3.8-27B` 2x (`max_tokens=256`): `r4` baseline vs `r5` VRAM-aware single-GPU auto-pinned MTP (`52.3 tps` mean, GPU `backend_sampling`) produce **4/4 bit-exact identical MD5s** (`0a7e06d6f958`, `f38bd88b434a`, `5a60ac41f335`, `922ab1942d8a`).
   - `LLAMA_SPEC_SUFFIX=0` vs `=1` (`max_tokens=256`): **4/4 bit-exact identical MD5s** on `Qwen3.8-27B` 2x, `Qwen3.8-Flash-Next 177B` 4x, and `Gemma-4-26B-A4B` 2x.
 - **Secondary `sm_61` target:** Clean pure-source build with `-DCMAKE_CUDA_ARCHITECTURES=61` (`llama-bench` and `llama-server`) verified with zero errors.
 

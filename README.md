@@ -12,6 +12,18 @@ Runs dense models, hybrid SSM/GDN models, looped MoEs (`Inkling-2`), and **70B-1
 
 Requires Linux x86_64, NVIDIA driver 580.x, and CUDA Toolkit 12.x (CUDA 13 dropped `sm_60`/`sm_61` and is rejected at configure time).
 
+### Option A: Precompiled Release Binaries (`sm_60` / `sm_61`)
+
+Download the portable Linux `x86_64` CUDA 12 tarball matching your GPU from [Releases](https://github.com/rgb-128/llama.cpp-p100/releases/latest) (`sm60` for Tesla P100; `sm61` for Tesla P40 / P4 / GTX 1080 Ti / Titan Xp), verify `SHA256SUMS.txt`, and run immediately:
+
+```bash
+tar -xzf llama.cpp-p100-v2026.12-pascal-r5-linux-x86_64-cuda12-sm60.tar.gz
+cd llama.cpp-p100-v2026.12-pascal-r5-linux-x86_64-cuda12-sm60
+./scripts/run-pascal.sh -m /path/to/model.gguf
+```
+
+### Option B: Build from Source (100% Pure C++/CUDA, MIT)
+
 ```bash
 git clone -b p100-universal-2026 https://github.com/rgb-128/llama.cpp-p100.git
 cd llama.cpp-p100
@@ -72,7 +84,7 @@ Zero external dependencies: pinned `CUDA_Host` slot-map/router DMA + per-GPU NUM
 | **Qwen3.6-35B-A3B** UD-Q4_K_XL | 20.8 GiB | **65.0 tps** | **124.6 tps** | **123.6 tps** | **123.9 tps** | 35B MoE at 65 tps on 1x 16 GB card, 125 tps on 2x |
 | **Gemma-4-26B-A4B** UD-Q4_K_XL | 15.8 GiB | **55.8 tps** | **76.0 tps** | **75.4 tps** | **78.4 tps** | Runs smoothly from 1x to 4x |
 | **Flint-39B-A2.5B** UD-Q4_K_XL | 23.3 GiB | **42.8 tps** | **74.4 tps** | **74.0 tps** | **74.1 tps** | 40B MoE on 1x 16 GB card |
-| **Qwen3.8-Flash-Next** UD-IQ2_XS (177B) | 70.6 GiB | **23.3 tps** | **26.0 tps** | **26.0 tps** | **41.1 tps** (`596.5` pp512) | 177B model at **23.3 tps on 1x**, **41.1 tps plain** and **51.1-55.4 tps + MTP on 4x** |
+| **Qwen3.8-Flash-Next** UD-IQ2_XS (177B) | 70.6 GiB | **23.3 tps** | **26.0 tps** | **26.0 tps** | **41.1 tps** (`596.5` pp512) | 177B model at **23.3 tps on 1x**, **41.1 tps plain** and **56.3-56.9 tps + MTP on 4x** (`77.1` peak edit) |
 | **GLM-5.3-Flash-Maya-S24** IQ2_XXS_S | 89.0 GiB | **6.5 tps** | **8.9 tps** | **12.5 tps** | **16.2-16.5 tps** | **2.2x decode / 3.2x prompt** vs unpinned (`7.5 -> 16.5 tps`), `88-92%` cache hit rate |
 
 ### Live Speculative Decode (`llama-server`, `temp=0`, 4-Prompt Suite, `-np 1`)
@@ -85,8 +97,8 @@ Measured with `./scripts/bench-pascal.sh --mode mtp` (`code`, `math`, `prose`, `
 | **Nemotron-3.5-Bolt-E4B** UD-Q8_K_XL | 1x / 2x P100 tensor | DFlash (`n_max=3`) | - | **100.1-113.9** (1x) / **118.9-123.9** (2x) |
 | **Gemma-4-26B-A4B-it** UD-Q4_K_XL | 2x P100 layer / tensor | MTP (`n_max=5` / `4`) | **98.6 tps** | **121.4** math / **97.0** code / **95.3** edit (2xT **105.4-106.4**) |
 | **Gemma-4-31B-it** UD-Q4_K_XL | 2x / 4x* P100 tensor | MTP (`n_max=4`) | - | **50.7-53.4** (2x) / **58.7-61.4** (4x*) |
-| **Qwen3.8-27B** UD-Q4_K_XL | 2x P100 tensor | Built-in MTP (`n_max=4`) / Ext Q4_0 (`n_max=5`) | **52.1 tps** / **52.6 tps** | **71.6** edit (20-problem eval agg: **74.7 tps**, peak **80.6 tps**) |
-| **Qwen3.8-Flash-Next** UD-IQ2_XS (177B) | 4x P100 tensor | MTP (`n_max=3`, `p_min=0.2`) | **51.1 tps** (`60.6%` acc) | **55.4** math / **49.8** code / **49.7** edit / **49.3** prose |
+| **Qwen3.8-27B** UD-Q4_K_XL | 2x P100 tensor | Built-in MTP / Auto-pinned Ext Q4_0 (`n_max=6`) | **52.1 tps** / **52.3 tps** (`52.6` `n_max=5`) | **71.6** edit (20-problem eval agg: **74.7 tps**, peak **80.6 tps**) |
+| **Qwen3.8-Flash-Next** UD-IQ2_XS (177B) | 4x P100 tensor | MTP (`n_max=6`, on-device `h_nextn_dev` + direct PLE) | **56.3-56.9 tps** | **77.1** edit / **57.3** math / **49.7** code / **43.3** prose |
 | **Inkling-2-Mini** UD-Q4_K_XL | 2x P100 tensor | DSpark (`n_max=3`) | - | **29.6-34.2** (plain 2xT: **36.2**) |
 
 ### Accuracy, Long-Context, and Kernel Verification Summary

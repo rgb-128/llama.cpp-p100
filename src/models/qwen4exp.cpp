@@ -5,6 +5,15 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
+#if defined(__linux__)
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <sys/mman.h>
+#include <unordered_set>
+#endif
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1387,10 +1396,14 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        if (embd != nullptr) {
+            return embd->ne[1] == params.ubatch.n_tokens;
+        }
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens] (device PLE / fallback)
+    ggml_tensor * embd = nullptr;   // F32 [ple_head_dim * ple_n_heads, n_tokens] (direct host gather)
 
     const llama_model & model;
 
@@ -1399,7 +1412,50 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<float>       embd_host;
 };
+
+#if defined(__linux__)
+static bool qwen4exp_try_mlock_ple(const ggml_tensor * ple) {
+    static const int env = [] {
+        const char * s = getenv("LLAMA_PLE_MLOCK");
+        return s ? atoi(s) : 1;
+    }();
+    if (env == 0 || ple == nullptr || ple->data == nullptr) {
+        return false;
+    }
+    static std::mutex mtx;
+    static std::unordered_set<const void *> tried;
+    static std::unordered_set<const void *> locked;
+    std::lock_guard<std::mutex> lk(mtx);
+    if (tried.count(ple->data)) {
+        return locked.count(ple->data) != 0;
+    }
+    tried.insert(ple->data);
+
+    const size_t nbytes = ggml_nbytes(ple);
+    size_t mem_avail_bytes = 0;
+    {
+        std::ifstream f("/proc/meminfo");
+        std::string key;
+        size_t kb = 0;
+        std::string unit;
+        while (f >> key >> kb >> unit) {
+            if (key == "MemAvailable:") {
+                mem_avail_bytes = kb * 1024ULL;
+                break;
+            }
+        }
+    }
+    constexpr size_t headroom = 8ULL << 30;
+    if (mem_avail_bytes > nbytes + headroom && mlock(ple->data, nbytes) == 0) {
+        locked.insert(ple->data);
+        LLAMA_LOG_INFO("%s: locked host PLE table in RAM (%.2f GiB)\n", __func__, nbytes / (1024.0 * 1024.0 * 1024.0));
+        return true;
+    }
+    return false;
+}
+#endif
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
@@ -1464,10 +1520,46 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
-
-        const bool prefetch = model.can_prefetch.count(ple);
+        bool ple_locked = false;
+#if defined(__linux__)
+        if (ple && ple->buffer && ggml_backend_buffer_is_host(ple->buffer)) {
+            ple_locked = qwen4exp_try_mlock_ple(ple);
+        }
+#endif
+        static const int prefetch_env = [] {
+            const char * s = getenv("LLAMA_PLE_PREFETCH");
+            return s ? atoi(s) : -1;
+        }();
+        const bool prefetch = (prefetch_env == 1) || (prefetch_env != 0 && !ple_locked && model.can_prefetch.count(ple));
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
+        }
+
+        if (embd != nullptr) {
+            const int64_t head_dim = hparams.ple_head_dim;
+            const int64_t n_rows   = (int64_t) idx.size();
+            const size_t  row_nb   = ple->nb[1];
+            const auto *  tt       = ggml_get_type_traits(ple->type);
+            embd_host.resize((size_t) n_rows * head_dim);
+            const uint8_t * base_ptr = static_cast<const uint8_t *>(ple->data);
+            const bool has_scale = model.per_layer_tok_embd_s != nullptr;
+            const float scale    = model.per_layer_tok_embd_scale;
+            for (int64_t k = 0; k < n_rows; ++k) {
+                float * dst_row = embd_host.data() + (size_t) k * head_dim;
+                const uint8_t * src_row = base_ptr + (size_t) idx[k] * row_nb;
+                if (ple->type == GGML_TYPE_F32) {
+                    std::memcpy(dst_row, src_row, (size_t) head_dim * sizeof(float));
+                } else {
+                    tt->to_float(src_row, dst_row, head_dim);
+                }
+                if (has_scale) {
+                    for (int64_t j = 0; j < head_dim; ++j) {
+                        dst_row[j] *= scale;
+                    }
+                }
+            }
+            ggml_backend_tensor_set(embd, embd_host.data(), 0, embd_host.size() * sizeof(float));
+            return;
         }
     }
 
@@ -1515,6 +1607,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
+
+    static const bool ple_direct_env = [] {
+        const char * s = getenv("LLAMA_PLE_DIRECT");
+        return !s || atoi(s) != 0;
+    }();
+    ggml_tensor * ple = model.per_layer_tok_embd;
+    const bool use_direct = ple_direct_env && ple != nullptr && ple->buffer != nullptr &&
+        ggml_backend_buffer_is_host(ple->buffer) && ple->data != nullptr &&
+        (ple->type == GGML_TYPE_F32 || ggml_get_type_traits(ple->type)->to_float != nullptr);
+
+    if (use_direct) {
+        // Dequantize host PLE rows directly in set_input() and upload F32 once: eliminates
+        // the CPU ggml_get_rows + ggml_scale graph split on every decode/verify step.
+        ple_inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
+        ggml_set_input(ple_inp->embd);
+        ggml_tensor * emb = ple_inp->embd;
+        res->add_input(std::move(ple_inp));
+        cb(emb, "ple_embd", -1);
+        return emb;
+    }
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
